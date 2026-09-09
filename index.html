@@ -60,6 +60,7 @@
   .chip{border:1px solid var(--line);background:var(--bg);color:var(--sub);border-radius:999px;
     padding:6px 12px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}
   .chip[aria-pressed="true"]{background:var(--ink);color:var(--card);border-color:var(--ink)}
+  .chip:disabled{opacity:.4;cursor:default;background:var(--bg);color:var(--sub);border-color:var(--line)}
   .chip .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:1px}
   .hint{color:var(--sub);font-size:12.5px;margin:2px 2px 0}
 
@@ -95,6 +96,12 @@
   .badge.LOSSLESS{color:var(--q-lossless)} .badge.HIGH{color:var(--q-high)}
   .badge.GOOD{color:var(--q-good)} .badge.OK{color:var(--q-ok)} .badge.LOW{color:var(--q-low)}
   .badge.UNPROBED{color:var(--sub);cursor:pointer} .badge.UNAVAILABLE{color:var(--sub)}
+  /* result kind: album/artist rows read differently from a single track */
+  .kind{font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;
+    color:var(--sub);border:1px solid var(--line);border-radius:6px;padding:1px 6px;white-space:nowrap}
+  .row.artist{cursor:pointer}
+  .row.artist .thumb{border-radius:50%}
+  .browse{font-size:12px;color:var(--accent);font-weight:600;white-space:nowrap}
   .why{grid-column:1/-1;font-size:12px;color:var(--sub);border-top:1px solid var(--line);
     margin-top:2px;padding-top:7px;word-break:break-word}
   .why a{color:var(--accent)}
@@ -140,6 +147,12 @@
       <button class="chip" data-src="soundcloud" aria-pressed="true"><span class="dot" style="background:var(--sc)"></span>SoundCloud</button>
       <button class="chip" data-src="bandcamp"   aria-pressed="true"><span class="dot" style="background:var(--bc)"></span>Bandcamp</button>
       <button class="chip" id="strictChip" aria-pressed="true" title="Hides music videos, reactions, karaoke and covers">Audio-first</button>
+    </div>
+    <div class="chips" id="typeChips" role="group" aria-label="What to search for">
+      <button class="chip" data-type="any"    aria-pressed="true">Any</button>
+      <button class="chip" data-type="artist" aria-pressed="false">Artist</button>
+      <button class="chip" data-type="album"  aria-pressed="false">Album / EP</button>
+      <button class="chip" data-type="track"  aria-pressed="false">Song</button>
     </div>
     <div class="hint" id="strictHint">Audio-first hides music videos &amp; reactions — official audio, lyric and visualiser uploads only.</div>
 

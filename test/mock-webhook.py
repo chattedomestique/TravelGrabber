@@ -18,6 +18,7 @@ Then open http://127.0.0.1:8899/ and set the webhook URL to the same origin.
 import json
 import os
 import sys
+import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,6 +59,39 @@ SOURCES = {
     "bandcamp":   {"status": "degraded", "count": 1, "error": "timeout"},
 }
 
+# type=album / type=artist. SoundCloud genuinely cannot search either (no set or user
+# search extractor), so it reports "unsupported" rather than silently returning nothing.
+ALBUMS = [
+    {"id": "bc:alb1", "kind": "album", "source": "bandcamp",
+     "url": "https://boardsofcanada.bandcamp.com/album/geogaddi",
+     "title": "Geogaddi", "artist": "Boards of Canada", "uploader": "Boards of Canada",
+     "track_count": 23, "duration": None, "thumbnail": "", "upload_date": "20020218",
+     "quality": {"state": "unprobed", "abr": None, "acodec": None, "label": None},
+     "reasons": [], "available": True},
+    {"id": "yt:alb2", "kind": "album", "source": "youtube",
+     "url": "https://www.youtube.com/playlist?list=PLxA687tYuMWh",
+     "title": "Boards of Canada - Inferno (Full Album)", "artist": "Boards of Canada",
+     "uploader": "Warp", "track_count": 12, "duration": None, "thumbnail": "",
+     "upload_date": None,
+     "quality": {"state": "unprobed", "abr": None, "acodec": None, "label": None},
+     "reasons": ["playlist:full album"], "available": True},
+]
+
+ARTISTS = [
+    {"id": "bc:art1", "kind": "artist", "source": "bandcamp",
+     "url": "https://boardsofcanada.bandcamp.com",
+     "title": "Boards of Canada", "artist": "Boards of Canada", "uploader": None,
+     "genre": "electronic", "location": "Scotland", "duration": None, "thumbnail": "",
+     "upload_date": None, "quality": {"state": "unprobed"}, "reasons": [], "available": True},
+]
+
+ALT_SOURCES = {
+    "youtube":    {"status": "ok", "count": 1, "hidden_by_filter": 2},
+    "bandcamp":   {"status": "ok", "count": 1, "hidden_by_filter": 0},
+    "soundcloud": {"status": "unsupported", "count": 0,
+                   "error": "SoundCloud has no album/artist search"},
+}
+
 
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **k):
@@ -89,6 +123,14 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path.startswith("/health"):
             return self._json({"ok": True, "service": "downie-webhook", "backend": "ytdlp"})
         if self.path.startswith("/search"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            kind = (qs.get("type") or ["any"])[0]
+            if kind == "album":
+                return self._json({"query": "boards of canada", "took_ms": 2100,
+                                   "sources": ALT_SOURCES, "results": ALBUMS})
+            if kind == "artist":
+                return self._json({"query": "boards of canada", "took_ms": 900,
+                                   "sources": ALT_SOURCES, "results": ARTISTS})
             return self._json({"query": "roygbiv", "took_ms": 4120,
                                "sources": SOURCES, "results": RESULTS})
         return super().do_GET()

@@ -59,6 +59,16 @@ def check_result(i, r):
     if not str(r.get("url", "")).startswith("http"):
         bad(f"{where}: url is not http(s)")
 
+    kind = r.get("kind", "track")
+    if kind not in ("track", "album", "artist"):
+        bad(f"{where}.kind={kind!r} — must be track|album|artist (omit for a plain track)")
+    if kind == "album" and not r.get("track_count"):
+        ok(f"{where}: album with no track_count — the row will just say 'album'")
+    # An artist is a browse target, not a download; the client renders it unselectable
+    # and quality is meaningless for it.
+    if kind == "artist":
+        return
+
     q = r.get("quality")
     if not isinstance(q, dict):
         bad(f"{where}.quality: must be an object, got {type(q).__name__}")
@@ -114,8 +124,9 @@ def main():
             if not isinstance(meta, dict):
                 bad(f"sources.{name}: must be an object")
                 continue
-            if meta.get("status") not in ("ok", "degraded", "error"):
-                bad(f"sources.{name}.status={meta.get('status')!r} — must be ok|degraded|error")
+            if meta.get("status") not in ("ok", "degraded", "error", "unsupported"):
+                bad(f"sources.{name}.status={meta.get('status')!r} — "
+                    "must be ok|degraded|error|unsupported")
             # Only meaningful for a source that actually ran; a degraded/errored
             # source has no filtered count to report, and the client tolerates that.
             if meta.get("status") == "ok" and "hidden_by_filter" not in meta:

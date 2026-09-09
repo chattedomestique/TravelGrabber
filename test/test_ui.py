@@ -8,7 +8,10 @@ the behaviours that are easy to regress and invisible to a syntax check:
   - paywalled/preview rows are disabled and cannot be selected
   - unprobed rows get upgraded by the auto-probe, filling in bitrate + upload date
   - a degraded source still shows the results that did arrive
-  - the hidden-by-filter escape hatch appears
+  - the hidden-by-filter escape hatch appears (and is NOT blamed on album searches)
+  - album rows are tagged, show a track count, and stay selectable
+  - artist rows are not downloadable, and tapping one drills into their releases
+  - a source that can't serve a search type says "unsupported" rather than going quiet
   - selection → download works
   - the original paste flow still works (it must never regress)
 
@@ -83,6 +86,41 @@ def run(pg):
     pg.click("#dlBtn")
     pg.wait_for_function("() => /Queued/i.test(document.querySelector('#srcStatus').innerText)", timeout=10000)
     check("download queued", "queued" in pg.inner_text("#srcStatus").lower())
+
+    # ── album search ──────────────────────────────────────────────────────
+    pg.click('.chip[data-type="album"]')
+    pg.wait_for_function(
+        "() => [...document.querySelectorAll('.kind')].some(k => k.textContent.trim() === 'album')",
+        timeout=15000)
+    check("album rows tagged", pg.evaluate(
+        "() => [...document.querySelectorAll('.kind')].filter(k => k.textContent.trim()==='album').length") == 2)
+    check("album shows track count", "23 tracks" in pg.inner_text("#results"))
+    check("albums are selectable (yt-dlp expands the URL)", pg.evaluate(
+        "() => [...document.querySelectorAll('.row input[type=checkbox]')].some(i => !i.disabled)"))
+    # SoundCloud genuinely can't do this — it must say so, not silently return nothing.
+    check("unsupported source surfaced", "unsupported" in pg.inner_text("#srcStatus").lower(),
+          pg.inner_text("#srcStatus"))
+    check("audio-first disabled for albums",
+          pg.evaluate("() => document.getElementById('strictChip').disabled"))
+    # The audio-first filter doesn't apply to albums, so blaming it would mislead.
+    check("no audio-first banner on album search", not pg.is_visible("#banner"))
+
+    # ── artist search, then drill into their releases ─────────────────────
+    pg.click('.chip[data-type="artist"]')
+    pg.wait_for_selector(".row.artist", timeout=15000)
+    check("artist row rendered", len(pg.query_selector_all(".row.artist")) == 1)
+    check("artist row is not downloadable", pg.evaluate(
+        "() => document.querySelectorAll('.row.artist input[type=checkbox]').length === 0"))
+    pg.click(".row.artist")
+    pg.wait_for_function(
+        "() => [...document.querySelectorAll('.kind')].some(k => k.textContent.trim() === 'album')",
+        timeout=15000)
+    check("tapping an artist drills into albums",
+          pg.evaluate("() => document.querySelector('.chip[data-type=album]').getAttribute('aria-pressed')") == "true")
+    check("query box updated to the artist", "Boards of Canada" in pg.input_value("#q"))
+
+    pg.click('.chip[data-type="any"]')
+    pg.wait_for_selector(".row", timeout=15000)
 
     pg.click("#tabPaste")
     check("paste view shows", pg.is_visible("#viewPaste"))

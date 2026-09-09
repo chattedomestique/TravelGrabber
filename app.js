@@ -2,13 +2,15 @@
 // Config (webhook URL + token) lives only in this device's localStorage — never in the repo.
 const $ = (id) => document.getElementById(id);
 // Keys kept as "downie.*" so existing installs don't lose their saved settings.
-const LS = { api: "downie.api", token: "downie.token", src: "tg.sources", strict: "tg.strict" };
+const LS = { api: "downie.api", token: "downie.token", src: "tg.sources", strict: "tg.strict",
+             type: "tg.type" };
 
 const S = {
   results: [],
   sel: new Set(),                                  // selected urls
   sources: { youtube: true, soundcloud: true, bandcamp: true },
   strict: true,
+  type: "any",                                     // any | artist | album | track
   ctrl: null,                                      // AbortController for the in-flight search
   searched: false,
 };
@@ -97,7 +99,8 @@ async function doSearch(ev) {
   setSrcStatus("Searching " + sources.join(", ") + "…");
   renderSkeletons();
 
-  const qs = new URLSearchParams({ q, sources: sources.join(","), strict: S.strict ? "1" : "0", limit: "20" });
+  const qs = new URLSearchParams({ q, sources: sources.join(","), type: S.type,
+                                   strict: S.strict ? "1" : "0", limit: "20" });
   try {
     const r = await api("/search?" + qs.toString(), { signal: S.ctrl.signal });
     if (r.status === 401) { setSrcStatus("Unauthorized — check the token (⚙).", true); $("results").innerHTML = ""; return; }
@@ -128,7 +131,10 @@ function setSrcStatus(msg, bad) {
 function renderSourceStatus(sources, took) {
   const parts = Object.entries(sources).map(([name, s]) => {
     if (s.status === "ok") return `${esc(name)} ${s.count}`;
-    return `<span class="bad">${esc(name)} ${esc(s.status)}${s.error ? " (" + esc(s.error) + ")" : ""}</span>`;
+    // "unsupported" is a fact about the source (SoundCloud can't search albums),
+    // not a failure — don't alarm the user with it.
+    const cls = s.status === "unsupported" ? "" : "bad";
+    return `<span class="${cls}">${esc(name)} ${esc(s.status)}${s.error ? " (" + esc(s.error) + ")" : ""}</span>`;
   });
   const t = took ? ` · ${(took / 1000).toFixed(1)}s` : "";
   $("srcStatus").innerHTML = parts.join(" · ") + t;
@@ -138,7 +144,9 @@ function renderSourceStatus(sources, took) {
 function renderBanner(sources) {
   const hidden = Object.values(sources).reduce((n, s) => n + (s.hidden_by_filter || 0), 0);
   const b = $("banner");
-  if (!hidden || !S.strict) { b.hidden = true; return; }
+  // The audio-first filter only applies to tracks — never blame it on an album/artist search.
+  const applies = S.type !== "album" && S.type !== "artist";
+  if (!hidden || !S.strict || !applies) { b.hidden = true; return; }
   b.hidden = false;
   b.innerHTML = `${hidden} result${hidden === 1 ? "" : "s"} hidden by the audio-first filter — ` +
     `<button id="showHidden">show them</button>`;
@@ -177,22 +185,34 @@ function render() {
   }
 
   box.innerHTML = S.results.map((r) => {
-    const dis = r.available === false;
-    const sub = [r.artist || r.uploader, fmtDur(r.duration), fmtDate(r.upload_date)].filter(Boolean).join(" · ");
+    const kind = r.kind || "track";
+    const isArtist = kind === "artist";
+    // An artist isn't a download — tapping one drills into their releases instead.
+    const dis = r.available === false || isArtist;
+    const sub = isArtist
+      ? [r.genre, r.location].filter(Boolean).join(" · ") || "artist"
+      : [r.artist || r.uploader,
+         kind === "album" ? (r.track_count ? r.track_count + " tracks" : "album") : fmtDur(r.duration),
+         fmtDate(r.upload_date)].filter(Boolean).join(" · ");
+
     return `
-    <div class="row${dis ? " disabled" : ""}">
-      <input type="checkbox" id="c_${esc(r.id)}" data-url="${esc(r.url)}"
+    <div class="row${dis ? " disabled" : ""}${isArtist ? " artist" : ""}"
+         ${isArtist ? `data-artist="${esc(r.title)}"` : ""}>
+      ${isArtist ? `<span></span>`
+                 : `<input type="checkbox" id="c_${esc(r.id)}" data-url="${esc(r.url)}"
              ${S.sel.has(r.url) ? "checked" : ""} ${dis ? "disabled" : ""}
-             aria-label="Select ${esc(r.title)}">
+             aria-label="Select ${esc(r.title)}">`}
       ${r.thumbnail ? `<img class="thumb" src="${esc(r.thumbnail)}" alt="" loading="lazy" width="56" height="42">`
                     : `<span class="thumb"></span>`}
       <div class="meta">
-        <div class="ttl"><label for="c_${esc(r.id)}">${esc(r.title)}</label></div>
+        <div class="ttl">${isArtist ? esc(r.title)
+                                    : `<label for="c_${esc(r.id)}">${esc(r.title)}</label>`}</div>
         <div class="sub">${esc(sub)}</div>
       </div>
       <div class="tags">
         <span class="pill ${esc(r.source)}">${esc(r.source)}</span>
-        ${qualityCell(r)}
+        ${kind !== "track" ? `<span class="kind">${esc(kind)}</span>` : ""}
+        ${isArtist ? `<span class="browse">releases ›</span>` : qualityCell(r)}
       </div>
       ${(r.reasons && r.reasons.length) ? `<div class="why">${esc(r.reasons.join(" · "))} —
          <a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">open</a></div>` : ""}
@@ -201,6 +221,15 @@ function render() {
 
   box.querySelectorAll('input[type=checkbox]').forEach((cb) => {
     cb.onchange = () => { cb.checked ? S.sel.add(cb.dataset.url) : S.sel.delete(cb.dataset.url); updateSelBar(); };
+  });
+  // Tapping an artist re-runs the search scoped to their releases — no extra endpoint needed.
+  box.querySelectorAll(".row.artist").forEach((row) => {
+    row.onclick = () => {
+      $("q").value = row.dataset.artist;
+      S.type = "album";
+      syncChips();
+      doSearch();
+    };
   });
   box.querySelectorAll("[data-probe]").forEach((b) => {
     b.onclick = () => probe([b.dataset.probe]);
@@ -290,12 +319,20 @@ function syncChips() {
   document.querySelectorAll(".chip[data-src]").forEach((c) => {
     c.setAttribute("aria-pressed", String(!!S.sources[c.dataset.src]));
   });
+  document.querySelectorAll(".chip[data-type]").forEach((c) => {
+    c.setAttribute("aria-pressed", String(c.dataset.type === S.type));
+  });
   $("strictChip").setAttribute("aria-pressed", String(S.strict));
-  $("strictHint").textContent = S.strict
-    ? "Audio-first hides music videos & reactions — official audio, lyric and visualiser uploads only."
+  // The audio-first filter only sorts video-vs-audio among tracks; it's moot for albums/artists.
+  $("strictChip").disabled = S.type === "album" || S.type === "artist";
+  $("strictHint").textContent =
+    S.type === "artist" ? "Searching artists — tap one to see their albums & EPs. SoundCloud can't search artists."
+    : S.type === "album" ? "Searching albums & EPs. SoundCloud can't search albums, so it won't contribute."
+    : S.strict ? "Audio-first hides music videos & reactions — official audio, lyric and visualiser uploads only."
     : "Showing everything, music videos included.";
   localStorage.setItem(LS.src, JSON.stringify(S.sources));
   localStorage.setItem(LS.strict, S.strict ? "1" : "0");
+  localStorage.setItem(LS.type, S.type);
 }
 
 /* ── boot ──────────────────────────────────────────────────────────────── */
@@ -308,6 +345,8 @@ window.addEventListener("DOMContentLoaded", () => {
     if (saved) S.sources = { ...S.sources, ...saved };
   } catch (e) { /* ignore malformed prefs */ }
   if (localStorage.getItem(LS.strict) === "0") S.strict = false;
+  const savedType = localStorage.getItem(LS.type);
+  if (["any", "artist", "album", "track"].includes(savedType)) S.type = savedType;
   syncChips();
 
   $("gear").onclick = () => showSettings();
@@ -322,6 +361,9 @@ window.addEventListener("DOMContentLoaded", () => {
     c.onclick = () => { S.sources[c.dataset.src] = !S.sources[c.dataset.src]; syncChips(); };
   });
   $("strictChip").onclick = () => { S.strict = !S.strict; syncChips(); if (S.searched) doSearch(); };
+  document.querySelectorAll(".chip[data-type]").forEach((c) => {
+    c.onclick = () => { S.type = c.dataset.type; syncChips(); if (S.searched) doSearch(); };
+  });
 
   $("save").onclick = () => {
     localStorage.setItem(LS.api, $("api").value.trim());
