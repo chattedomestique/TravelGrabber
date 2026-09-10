@@ -11,6 +11,7 @@ const S = {
   sources: { youtube: true, soundcloud: true, bandcamp: true },
   strict: true,
   type: "any",                                     // any | artist | album | track
+  nowPlaying: null,                                // source url currently auditioned
   ctrl: null,                                      // AbortController for the in-flight search
   searched: false,
 };
@@ -212,7 +213,13 @@ function render() {
       <div class="tags">
         <span class="pill ${esc(r.source)}">${esc(r.source)}</span>
         ${kind !== "track" ? `<span class="kind">${esc(kind)}</span>` : ""}
-        ${isArtist ? `<span class="browse">releases ›</span>` : qualityCell(r)}
+        <span style="display:flex;gap:6px;align-items:center">
+          ${(kind === "track" && r.available !== false)
+            ? `<button class="play" data-play="${esc(r.url)}" data-title="${esc(r.title)}"
+                       aria-pressed="${S.nowPlaying === r.url}" title="Preview">
+                 ${S.nowPlaying === r.url ? "❚❚" : "▶"}</button>` : ""}
+          ${isArtist ? `<span class="browse">releases ›</span>` : qualityCell(r)}
+        </span>
       </div>
       ${(r.reasons && r.reasons.length) ? `<div class="why">${esc(r.reasons.join(" · "))} —
          <a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">open</a></div>` : ""}
@@ -221,6 +228,9 @@ function render() {
 
   box.querySelectorAll('input[type=checkbox]').forEach((cb) => {
     cb.onchange = () => { cb.checked ? S.sel.add(cb.dataset.url) : S.sel.delete(cb.dataset.url); updateSelBar(); };
+  });
+  box.querySelectorAll("[data-play]").forEach((b) => {
+    b.onclick = (e) => { e.stopPropagation(); togglePlay(b.dataset.play, b.dataset.title); };
   });
   // Tapping an artist re-runs the search scoped to their releases — no extra endpoint needed.
   box.querySelectorAll(".row.artist").forEach((row) => {
@@ -235,11 +245,13 @@ function render() {
     b.onclick = () => probe([b.dataset.probe]);
   });
   updateSelBar();
+  syncPlayer();
 }
 
 function updateSelBar() {
   const n = S.sel.size;
   $("selbar").hidden = n === 0;
+  document.body.classList.toggle("has-sel", n > 0);
   if (!n) return;
   const total = S.results.filter((r) => S.sel.has(r.url)).reduce((t, r) => t + (r.duration || 0), 0);
   $("selInfo").textContent = `${n} selected${total ? " · " + fmtDur(total) : ""}`;
@@ -301,6 +313,82 @@ async function downloadSelected() {
   } finally {
     $("dlBtn").disabled = false; updateSelBar();
   }
+}
+
+/* ── audition player ───────────────────────────────────────────────────── */
+
+// An <audio> element cannot send an Authorization header, so /preview returns an
+// unguessable, expiring id and the resulting URL is itself the capability.
+const audio = new Audio();
+audio.preload = "auto";
+// Keep it in the DOM: more predictable media handling, and inspectable by tests.
+audio.hidden = true;
+window.addEventListener("DOMContentLoaded", () => document.body.appendChild(audio));
+const previewIds = new Map();                    // source url -> preview id
+
+async function requestPreview(url) {
+  if (previewIds.has(url)) return previewIds.get(url);
+  const r = await api("/preview", { method: "POST", body: JSON.stringify({ url }) });
+  if (!r.ok) throw new Error("preview " + r.status);
+  const d = await r.json().catch(() => ({}));
+  if (!d.id) throw new Error("no preview id");
+  previewIds.set(url, d.id);
+  return d.id;
+}
+
+async function togglePlay(url, title) {
+  if (S.nowPlaying === url) {                    // same row → pause/resume
+    if (audio.paused) audio.play().catch(() => {}); else audio.pause();
+    syncPlayer(); return;
+  }
+  S.nowPlaying = url;
+  $("player").hidden = false;
+  document.body.classList.add("has-player");
+  $("pTitle").textContent = title || "…";
+  $("pTime").textContent = "buffering…";
+  $("pSeek").value = "0";
+  syncPlayer();
+  try {
+    const id = await requestPreview(url);
+    if (S.nowPlaying !== url) return;             // user moved on while we were fetching
+    audio.src = apiBase() + "/preview/" + encodeURIComponent(id);
+    await audio.play();
+    prebufferNext(url);
+  } catch (e) {
+    $("pTitle").textContent = "Couldn't preview this one";
+    $("pTime").textContent = "";
+    S.nowPlaying = null;
+    syncPlayer();
+  }
+}
+
+// Warm the next track's preview on the mini so skipping down the list is instant.
+function prebufferNext(url) {
+  const i = S.results.findIndex((r) => r.url === url);
+  const next = S.results.slice(i + 1)
+    .find((r) => (r.kind || "track") === "track" && r.available !== false);
+  if (next) requestPreview(next.url).catch(() => {});
+}
+
+function stopPlayer() {
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  S.nowPlaying = null;
+  $("player").hidden = true;
+  document.body.classList.remove("has-player");
+  syncPlayer();
+}
+
+// Keep the row buttons and the player bar in agreement without a full re-render.
+function syncPlayer() {
+  const playing = S.nowPlaying && !audio.paused;
+  $("playPause").textContent = playing ? "❚❚" : "▶";
+  document.querySelectorAll("[data-play]").forEach((b) => {
+    const on = b.dataset.play === S.nowPlaying;
+    b.setAttribute("aria-pressed", String(on));
+    b.textContent = on && playing ? "❚❚" : "▶";
+  });
 }
 
 /* ── chrome: tabs, chips, settings ─────────────────────────────────────── */
@@ -384,6 +472,27 @@ window.addEventListener("DOMContentLoaded", () => {
     showMode("search");
     if (!settingsOk()) showSettings(true);
   }
+
+  audio.addEventListener("timeupdate", () => {
+    if (!audio.duration || !isFinite(audio.duration)) return;
+    $("pSeek").value = String(Math.round((audio.currentTime / audio.duration) * 1000));
+    $("pTime").textContent = fmtDur(audio.currentTime) + " / " + fmtDur(audio.duration);
+  });
+  audio.addEventListener("play", syncPlayer);
+  audio.addEventListener("pause", syncPlayer);
+  audio.addEventListener("ended", syncPlayer);
+  audio.addEventListener("error", () => {
+    if (!S.nowPlaying) return;
+    $("pTitle").textContent = "Preview failed to load";
+    S.nowPlaying = null; syncPlayer();
+  });
+  $("playPause").onclick = () => { audio.paused ? audio.play().catch(() => {}) : audio.pause(); };
+  $("pClose").onclick = stopPlayer;
+  $("pSeek").oninput = () => {
+    if (audio.duration && isFinite(audio.duration)) {
+      audio.currentTime = (Number($("pSeek").value) / 1000) * audio.duration;
+    }
+  };
 
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 });

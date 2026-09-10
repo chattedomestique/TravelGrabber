@@ -93,9 +93,56 @@ ALT_SOURCES = {
 }
 
 
+def _make_wav(seconds=6, rate=8000):
+    """A real, playable WAV so the <audio> element genuinely decodes something."""
+    import io
+    import math
+    import struct
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(
+            struct.pack("<h", int(9000 * math.sin(2 * math.pi * 440 * i / rate)))
+            for i in range(rate * seconds)))
+    return buf.getvalue()
+
+
+PREVIEW_AUDIO = _make_wav()
+PREVIEWS = {}          # id -> source url
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **k):
         super().__init__(*a, directory=ROOT, **k)
+
+    def _serve_preview(self, pid):
+        """Range-capable audio delivery — the client seeks, so 206 must work."""
+        if pid not in PREVIEWS:
+            return self._json({"ok": False, "error": "unknown preview"}, 404)
+        data = PREVIEW_AUDIO
+        rng = self.headers.get("Range")
+        start, end = 0, len(data) - 1
+        code = 200
+        if rng and rng.startswith("bytes="):
+            part = rng[6:].split("-")
+            if part[0]:
+                start = int(part[0])
+            if len(part) > 1 and part[1]:
+                end = min(int(part[1]), end)
+            code = 206
+        chunk = data[start:end + 1]
+        self.send_response(code)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Accept-Ranges", "bytes")
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+        self._cors()
+        self.send_header("Content-Length", str(len(chunk)))
+        self.end_headers()
+        self.wfile.write(chunk)
 
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -122,6 +169,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/health"):
             return self._json({"ok": True, "service": "downie-webhook", "backend": "ytdlp"})
+        if self.path.startswith("/preview/"):
+            return self._serve_preview(urllib.parse.unquote(self.path.split("/preview/", 1)[1]))
         if self.path.startswith("/search"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             kind = (qs.get("type") or ["any"])[0]
@@ -147,6 +196,13 @@ class Handler(SimpleHTTPRequestHandler):
                 u: {"state": "resolved", "abr": 129.5, "acodec": "opus", "asr": 48000,
                     "ext": "webm", "upload_date": "20020122", "label": "GOOD", "available": True}
                 for u in data.get("urls", [])}})
+
+        if self.path.startswith("/preview"):
+            u = data.get("url", "")
+            pid = "pv" + str(abs(hash(u)) % 10**12)
+            PREVIEWS[pid] = u
+            return self._json({"id": pid, "expires_in": 3600,
+                               "content_type": "audio/wav", "abr": 128})
 
         if self.path.startswith("/add"):
             # Accept both the legacy single-url form and the new batch form.

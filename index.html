@@ -26,6 +26,10 @@
   body{background:var(--bg);color:var(--ink);
     font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;
     -webkit-font-smoothing:antialiased; padding:max(16px,env(safe-area-inset-top)) 16px 96px;}
+  /* the fixed player / selection bars would otherwise trap the last result */
+  body.has-player{padding-bottom:150px}
+  body.has-sel{padding-bottom:150px}
+  body.has-player.has-sel{padding-bottom:210px}
   .wrap{max-width:640px;margin:0 auto}
   header{display:flex;align-items:baseline;justify-content:space-between;margin:8px 2px 14px}
   h1{font-family:"New York","Iowan Old Style",Georgia,serif;font-weight:600;font-size:26px;
@@ -112,6 +116,23 @@
   .empty button{background:none;border:0;color:var(--accent);font:inherit;font-weight:600;cursor:pointer}
 
   /* selection bar */
+  /* audition player — sits above the selection bar when both are up */
+  .play{background:none;border:1px solid var(--line);color:var(--accent);border-radius:50%;
+    width:26px;height:26px;font-size:11px;line-height:1;cursor:pointer;padding:0;font-family:inherit}
+  .play[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+  .play:disabled{opacity:.35;cursor:default}
+  .player{position:fixed;left:0;right:0;bottom:0;z-index:25;background:var(--card);
+    border-top:1px solid var(--line);box-shadow:0 -6px 20px rgba(60,40,20,.10);
+    display:flex;align-items:center;gap:11px;
+    padding:9px max(14px,env(safe-area-inset-left)) max(9px,env(safe-area-inset-bottom))}
+  body.has-sel .player{bottom:62px}
+  .pbtn{background:var(--accent);color:var(--accent-ink);border:0;border-radius:50%;width:38px;height:38px;
+    font-size:14px;cursor:pointer;flex:0 0 auto;font-family:inherit}
+  .pmeta{flex:1;min-width:0}
+  .ptitle{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pseek{width:100%;margin:3px 0 0;accent-color:var(--accent);height:16px;padding:0;background:none;border:0}
+  .ptime{font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums;flex:0 0 auto}
+  .pclose{background:none;border:0;color:var(--sub);font-size:15px;cursor:pointer;padding:4px;flex:0 0 auto}
   .selbar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);
     padding:11px max(14px,env(safe-area-inset-left)) max(11px,env(safe-area-inset-bottom));
     display:flex;gap:10px;align-items:center;box-shadow:0 -6px 20px rgba(60,40,20,.08);z-index:20}
@@ -186,6 +207,16 @@
   </section>
 
   <footer>Runs yt-dlp on sunhouse-mini · paste &amp; forget</footer>
+</div>
+
+<div class="player" id="player" hidden>
+  <button class="pbtn" id="playPause" aria-label="Play or pause">▶</button>
+  <div class="pmeta">
+    <div class="ptitle" id="pTitle"></div>
+    <input class="pseek" id="pSeek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
+  </div>
+  <span class="ptime" id="pTime">0:00</span>
+  <button class="pclose" id="pClose" aria-label="Close player">✕</button>
 </div>
 
 <div class="selbar" id="selbar" hidden>

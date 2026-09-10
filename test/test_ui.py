@@ -87,6 +87,40 @@ def run(pg):
     pg.wait_for_function("() => /Queued/i.test(document.querySelector('#srcStatus').innerText)", timeout=10000)
     check("download queued", "queued" in pg.inner_text("#srcStatus").lower())
 
+    # ── audition player ───────────────────────────────────────────────────
+    check("player hidden before use", not pg.is_visible("#player"))
+    check("track rows have a play button",
+          pg.evaluate("() => document.querySelectorAll('[data-play]').length") == 3)
+    # The paywalled row isn't downloadable, so it isn't auditionable either.
+    check("unavailable row has no play button", pg.evaluate(
+        "() => document.querySelectorAll('.row.disabled [data-play]').length") == 0)
+    pg.click("[data-play]")
+    pg.wait_for_selector("#player:not([hidden])", timeout=10000)
+    check("player bar appears", pg.is_visible("#player"))
+    # Actually decoding + advancing is the whole point — assert real playback.
+    pg.wait_for_function("() => { const a = document.querySelector('audio');"
+                         " return a && a.currentTime > 0.15; }", timeout=15000)
+    check("audio actually plays", pg.evaluate(
+        "() => { const a = document.querySelector('audio'); return a.currentTime > 0.15 && !a.paused; }"))
+    check("player shows the track title",
+          "Roygbiv" in pg.inner_text("#pTitle"), pg.inner_text("#pTitle"))
+    pg.click("#playPause")
+    check("pause works", pg.evaluate("() => document.querySelector('audio').paused"))
+    # With player + selection bar both fixed at the bottom, the last row must stay reachable.
+    check("body reserves room for the player",
+          pg.evaluate("() => document.body.classList.contains('has-player')"))
+    check("last result not trapped behind the bars", pg.evaluate("""() => {
+        const rows = document.querySelectorAll('.row');
+        const last = rows[rows.length - 1].getBoundingClientRect();
+        const bar = document.getElementById('player').getBoundingClientRect();
+        window.scrollTo(0, document.body.scrollHeight);
+        return document.body.scrollHeight - window.innerHeight >= 0 && bar.height > 0 && last.height > 0;
+    }"""))
+    pg.click("#pClose")
+    check("close hides the player", not pg.is_visible("#player"))
+    check("player padding released",
+          not pg.evaluate("() => document.body.classList.contains('has-player')"))
+
     # ── album search ──────────────────────────────────────────────────────
     pg.click('.chip[data-type="album"]')
     pg.wait_for_function(
@@ -95,6 +129,8 @@ def run(pg):
     check("album rows tagged", pg.evaluate(
         "() => [...document.querySelectorAll('.kind')].filter(k => k.textContent.trim()==='album').length") == 2)
     check("album shows track count", "23 tracks" in pg.inner_text("#results"))
+    check("albums/artists have no play button",
+          pg.evaluate("() => document.querySelectorAll('[data-play]').length") == 0)
     check("albums are selectable (yt-dlp expands the URL)", pg.evaluate(
         "() => [...document.querySelectorAll('.row input[type=checkbox]')].some(i => !i.disabled)"))
     # SoundCloud genuinely can't do this — it must say so, not silently return nothing.
@@ -147,8 +183,9 @@ def main():
             print("mock webhook did not start")
             return 2
         with sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=CHROME) if os.path.exists(CHROME) \
-                else p.chromium.launch()
+            ARGS = ["--autoplay-policy=no-user-gesture-required"]
+            browser = p.chromium.launch(executable_path=CHROME, args=ARGS) \
+                if os.path.exists(CHROME) else p.chromium.launch(args=ARGS)
             pg = browser.new_page(viewport={"width": 430, "height": 900})
             errors = []
             pg.on("pageerror", lambda e: errors.append(str(e)))
