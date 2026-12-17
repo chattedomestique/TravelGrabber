@@ -3,38 +3,48 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#2b2622">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f1ea" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1c1916" media="(prefers-color-scheme: dark)">
 <title>TravelGrabber</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="icon.svg">
+<!-- iOS ignores SVG touch icons — it needs a PNG for the Home Screen. -->
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <style>
   :root{
-    --bg:#f4f1ea; --card:#fffdf8; --ink:#2b2622; --sub:#8a8178;
-    --accent:#d8602e; --accent-ink:#fff; --line:#e7e1d6; --ok:#3f7d52; --err:#c0492f;
-    --chip:#efeae0; --yt:#c4302b; --sc:#e8703a; --bc:#2f7d84;
-    --q-lossless:#7a5bd0; --q-high:#3f7d52; --q-good:#3a6ea8; --q-ok:#a8792a; --q-low:#c0492f;
+    color-scheme:light dark;
+    --bg:#f4f1ea; --card:#fffdf8; --ink:#2b2622; --sub:#6b6259;
+    --accent:#b24a1c; --accent-ink:#fff; --line:#e7e1d6; --ok:#347049; --err:#ad3f27; --warn:#855600;
+    --chip:#efeae0; --yt:#c4302b; --sc:#b4521f; --bc:#2f7d84;
+    --q-lossless:#6a4bc4; --q-high:#347049; --q-good:#335f94; --q-ok:#85601c; --q-low:#ad3f27;
   }
   @media (prefers-color-scheme: dark){
-    :root{ --bg:#1c1916; --card:#262220; --ink:#f0ebe2; --sub:#9a9087;
-           --line:#352f2b; --accent:#e8743d; --chip:#332d29;
-           --q-lossless:#a78bfa; --q-high:#6cc48a; --q-good:#7fb0e0; --q-ok:#d6a94e; --q-low:#e8735c; }
+    :root{ --bg:#1c1916; --card:#262220; --ink:#f0ebe2; --sub:#ada399;
+           --line:#3d3631; --accent:#e8743d; --accent-ink:#1c1916; --chip:#332d29;
+           --ok:#6cc48a; --err:#f08a72; --warn:#e0b35a;
+           --q-lossless:#a78bfa; --q-high:#6cc48a; --q-good:#7fb0e0; --q-ok:#d6a94e; --q-low:#f08a72; }
   }
-  *{box-sizing:border-box} html,body{margin:0;height:100%}
+  *{box-sizing:border-box} html,body{margin:0;min-height:100%}
   /* Author display rules (e.g. .selbar{display:flex}) beat the UA [hidden] rule — pin it. */
   [hidden]{display:none!important}
   body{background:var(--bg);color:var(--ink);
     font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;
-    -webkit-font-smoothing:antialiased; padding:max(16px,env(safe-area-inset-top)) 16px 96px;}
-  /* the fixed player / selection bars would otherwise trap the last result */
-  body.has-player{padding-bottom:150px}
-  body.has-sel{padding-bottom:150px}
-  body.has-player.has-sel{padding-bottom:210px}
+    -webkit-font-smoothing:antialiased;
+    /* --dock is the measured height of the fixed bars, so nothing is ever trapped behind them */
+    padding:max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right))
+      calc(var(--dock,0px) + 48px) max(16px,env(safe-area-inset-left));}
   .wrap{max-width:640px;margin:0 auto}
-  header{display:flex;align-items:baseline;justify-content:space-between;margin:8px 2px 14px}
+  button,a,label{touch-action:manipulation}
+  button{font-family:inherit}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  header{display:flex;align-items:center;justify-content:space-between;margin:0 2px 10px}
   h1{font-family:"New York","Iowan Old Style",Georgia,serif;font-weight:600;font-size:26px;
     letter-spacing:-.02em;margin:0}
-  .gear{background:none;border:0;color:var(--sub);font-size:20px;cursor:pointer;padding:6px}
+  h2{font-size:16px;margin:0}
+  .gear{background:none;border:0;color:var(--sub);font-size:22px;cursor:pointer;
+    min-width:44px;min-height:44px;margin-right:-8px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:16px;
     padding:18px;box-shadow:0 1px 2px rgba(60,40,20,.04),0 8px 24px rgba(60,40,20,.05)}
   label{display:block;font-size:12px;letter-spacing:.02em;color:var(--sub);
@@ -42,187 +52,290 @@
   textarea,input{width:100%;background:var(--bg);border:1px solid var(--line);
     border-radius:10px;color:var(--ink);padding:12px 13px;font-size:16px;font-family:inherit}
   textarea{min-height:84px;resize:vertical}
-  button.go{margin-top:14px;width:100%;background:var(--accent);color:var(--accent-ink);
+  button.go{margin-top:14px;width:100%;min-height:44px;background:var(--accent);color:var(--accent-ink);
     border:0;border-radius:11px;padding:15px;font-size:16px;font-weight:600;cursor:pointer;
     transition:transform .15s,filter .15s}
   button.go:active{transform:scale(.985)} button.go:disabled{opacity:.5;cursor:default}
-  #status{margin:14px 2px 0;min-height:22px;font-size:14.5px}
+  button.go.alt{background:var(--ink);color:var(--card)}
+  .msg{margin:12px 2px 0;font-size:14.5px}
+  #status{min-height:22px}
   .ok{color:var(--ok)} .err{color:var(--err)} .busy{color:var(--sub)}
   footer{color:var(--sub);font-size:12px;text-align:center;margin:22px 0 6px}
+  .linkbtn{background:none;border:0;color:var(--accent);font:inherit;font-weight:600;cursor:pointer;
+    min-height:44px;padding:0 6px}
+
+  /* notices: offline, YouTube pause, downloader down, app update */
+  .notice{border:1px solid var(--line);border-left:4px solid var(--warn);background:var(--card);
+    border-radius:10px;padding:10px 12px;margin:0 0 12px;font-size:13.5px;overflow-wrap:anywhere}
+  .notice strong{display:block;color:var(--warn);font-size:14px}
+  .notice .linkbtn{padding:0}
+
+  #settings{margin:0 0 14px}
+  #settings h2{margin:0 2px 4px}
+  #settings .field{margin-top:14px}
 
   /* mode switch */
   .modes{display:flex;gap:6px;background:var(--chip);border-radius:12px;padding:4px;margin:0 0 14px}
-  .mode{flex:1;border:0;background:none;color:var(--sub);font:inherit;font-size:14.5px;font-weight:600;
-    padding:9px;border-radius:9px;cursor:pointer}
+  .mode{flex:1 1 auto;border:0;background:none;color:var(--sub);font:inherit;font-size:14.5px;font-weight:600;
+    min-height:44px;padding:9px 4px;border-radius:9px;cursor:pointer;white-space:nowrap}
   .mode[aria-selected="true"]{background:var(--card);color:var(--ink);box-shadow:0 1px 2px rgba(60,40,20,.08)}
+  .count{display:inline-block;min-width:19px;margin-left:5px;padding:0 5px;border-radius:999px;
+    background:var(--sub);color:var(--card);font-size:11.5px;line-height:19px;vertical-align:1px}
+  .count.bad{background:var(--err)}
 
   /* search */
   .searchrow{display:flex;gap:8px}
-  .searchrow input{flex:1}
-  .searchrow button{margin:0;width:auto;padding:0 18px;flex:0 0 auto}
-  .chips{display:flex;flex-wrap:wrap;gap:7px;margin:13px 0 0}
+  .searchrow input{flex:1;min-width:0}
+  .searchrow button.go{margin:0;width:auto;padding:0 18px;flex:0 0 auto}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin:13px 0 0}
   .chip{border:1px solid var(--line);background:var(--bg);color:var(--sub);border-radius:999px;
-    padding:6px 12px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}
+    min-height:36px;padding:6px 12px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}
   .chip[aria-pressed="true"]{background:var(--ink);color:var(--card);border-color:var(--ink)}
   .chip:disabled{opacity:.4;cursor:default;background:var(--bg);color:var(--sub);border-color:var(--line)}
   .chip .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:1px}
-  .hint{color:var(--sub);font-size:12.5px;margin:2px 2px 0}
+  .hint{color:var(--sub);font-size:12.5px;margin:4px 2px 0}
+  .hint.err{color:var(--err)}
 
-  .srcstatus{margin:12px 2px 0;font-size:12.5px;color:var(--sub)}
+  .srcstatus{margin:12px 2px 0;font-size:13px;color:var(--sub);overflow-wrap:anywhere}
   .srcstatus .bad{color:var(--err)}
-  .banner{margin:12px 0 0;padding:10px 12px;border:1px dashed var(--line);border-radius:10px;
+  .banner{margin:12px 0 0;padding:6px 12px;border:1px dashed var(--line);border-radius:10px;
     font-size:13.5px;color:var(--sub)}
-  .banner button{background:none;border:0;color:var(--accent);font:inherit;font-weight:600;cursor:pointer;padding:0}
+  .banner button,.empty button{background:none;border:0;color:var(--accent);font:inherit;font-weight:600;
+    cursor:pointer;min-height:44px;padding:0 4px}
 
   /* results */
   .rows{margin-top:14px;display:flex;flex-direction:column;gap:8px}
-  .row{display:grid;grid-template-columns:auto 56px 1fr auto;gap:11px;align-items:center;
-    border:1px solid var(--line);border-radius:12px;padding:9px 11px;background:var(--bg)}
-  .row.disabled{opacity:.5}
-  .row input[type=checkbox]{width:20px;height:20px;accent-color:var(--accent);margin:0}
+  .row{display:grid;grid-template-columns:30px 56px minmax(0,1fr);gap:9px;align-items:center;
+    border:1px solid var(--line);border-radius:12px;padding:9px 10px 9px 4px;background:var(--bg);cursor:pointer}
+  /* the whole left edge of the row is the checkbox's tap target */
+  .pick{display:flex;align-items:center;justify-content:center;align-self:stretch;margin:0;cursor:pointer;
+    min-height:44px}
+  .row input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent);margin:0}
+  .art{position:relative;width:56px;height:56px;display:flex;align-items:center;justify-content:center}
   .thumb{width:56px;height:42px;object-fit:cover;border-radius:6px;background:var(--chip);display:block}
+  /* 44px to tap, but only a small disc drawn, so the artwork stays visible */
+  .play{position:absolute;inset:6px;margin:auto;width:44px;height:44px;z-index:1;border:0;border-radius:50%;
+    background:none;color:#fff;font-size:11px;line-height:1;cursor:pointer;padding:0}
+  .play::before{content:"";position:absolute;inset:9px;border-radius:50%;background:rgba(20,16,14,.66);z-index:-1}
+  .play[aria-pressed="true"]{color:var(--accent-ink)}
+  .play[aria-pressed="true"]::before{background:var(--accent)}
   .meta{min-width:0}
-  .ttl{font-size:14.5px;font-weight:600;line-height:1.3;overflow:hidden;text-overflow:ellipsis;
-    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .ttl{font-size:14.5px;font-weight:600;line-height:1.3;overflow:hidden;overflow-wrap:anywhere;
+    display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
   /* the title is wrapped in <label> for a big tap target — undo the form-label styling */
   .ttl label{text-transform:none;font-size:inherit;color:inherit;font-weight:inherit;
     letter-spacing:normal;margin:0;display:inline;cursor:pointer}
-  .row.disabled .ttl{text-decoration:line-through}
+  .artistbtn{background:none;border:0;padding:0;margin:0;font:inherit;color:inherit;text-align:left;
+    cursor:pointer;min-height:32px}
+  .row.gone .ttl{text-decoration:line-through}
+  .row.gone .art,.row.gone .ttl,.row.gone .pill{opacity:.55}
+  .row.gone,.row.gone .pick{cursor:default}
   /* wrap rather than truncate — duration/upload-date sit last and must not be cut off */
-  .sub{font-size:12.5px;color:var(--sub);margin-top:2px;overflow:hidden;
-    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
-  .tags{display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+  .sub{font-size:12.5px;color:var(--sub);margin-top:2px;overflow-wrap:anywhere}
+  .nw{white-space:nowrap}
+  .tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:5px}
   .pill{font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;
-    padding:2px 7px;border-radius:999px;color:#fff;white-space:nowrap}
+    padding:2px 7px;border-radius:999px;color:#fff;white-space:nowrap;background:#6b6259}
   .pill.youtube{background:var(--yt)} .pill.soundcloud{background:var(--sc)} .pill.bandcamp{background:var(--bc)}
   .badge{font-size:10.5px;font-weight:700;letter-spacing:.04em;padding:2px 7px;border-radius:6px;
     border:1px solid currentColor;white-space:nowrap;background:none;font-family:inherit;cursor:default}
   .badge.LOSSLESS{color:var(--q-lossless)} .badge.HIGH{color:var(--q-high)}
   .badge.GOOD{color:var(--q-good)} .badge.OK{color:var(--q-ok)} .badge.LOW{color:var(--q-low)}
-  .badge.UNPROBED{color:var(--sub);cursor:pointer} .badge.UNAVAILABLE{color:var(--sub)}
+  .badge.UNAVAILABLE{color:var(--sub)}
+  /* small-looking button, 44px-tall tap area */
+  .badge.UNPROBED,.badge.UNCHECKED{color:var(--sub);cursor:pointer;position:relative;min-height:28px}
+  .badge.UNCHECKED{color:var(--warn)}
+  .badge.UNPROBED::after,.badge.UNCHECKED::after,.open::after{content:"";position:absolute;inset:-9px -4px}
   /* result kind: album/artist rows read differently from a single track */
   .kind{font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;
     color:var(--sub);border:1px solid var(--line);border-radius:6px;padding:1px 6px;white-space:nowrap}
-  .row.artist{cursor:pointer}
-  .row.artist .thumb{border-radius:50%}
-  .browse{font-size:12px;color:var(--accent);font-weight:600;white-space:nowrap}
-  .why{grid-column:1/-1;font-size:12px;color:var(--sub);border-top:1px solid var(--line);
-    margin-top:2px;padding-top:7px;word-break:break-word}
-  .why a{color:var(--accent)}
-  .skel{height:62px;border-radius:12px;background:linear-gradient(90deg,var(--chip),var(--bg),var(--chip));
+  .row.artist .thumb{border-radius:50%;width:48px;height:48px}
+  .browse{font-size:12.5px;color:var(--accent);font-weight:600;white-space:nowrap}
+  .open{position:relative;font-size:12.5px;color:var(--accent);margin-left:auto;padding:2px 4px;white-space:nowrap}
+  .note{font-size:12.5px;color:var(--warn);margin-top:5px;overflow-wrap:anywhere}
+  .row.gone .note{color:var(--err)}
+  .skel{height:74px;border-radius:12px;background:linear-gradient(90deg,var(--chip),var(--bg),var(--chip));
     background-size:200% 100%;animation:sh 1.2s linear infinite}
   @keyframes sh{0%{background-position:200% 0}100%{background-position:-200% 0}}
+  @media (prefers-reduced-motion: reduce){ .skel{animation:none} button.go{transition:none} }
   .empty{text-align:center;color:var(--sub);font-size:14px;padding:22px 6px}
-  .empty button{background:none;border:0;color:var(--accent);font:inherit;font-weight:600;cursor:pointer}
 
-  /* selection bar */
-  /* audition player — sits above the selection bar when both are up */
-  .play{background:none;border:1px solid var(--line);color:var(--accent);border-radius:50%;
-    width:26px;height:26px;font-size:11px;line-height:1;cursor:pointer;padding:0;font-family:inherit}
-  .play[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
-  .play:disabled{opacity:.35;cursor:default}
-  .player{position:fixed;left:0;right:0;bottom:0;z-index:25;background:var(--card);
-    border-top:1px solid var(--line);box-shadow:0 -6px 20px rgba(60,40,20,.10);
-    display:flex;align-items:center;gap:11px;
-    padding:9px max(14px,env(safe-area-inset-left)) max(9px,env(safe-area-inset-bottom))}
-  body.has-sel .player{bottom:62px}
-  .pbtn{background:var(--accent);color:var(--accent-ink);border:0;border-radius:50%;width:38px;height:38px;
+  /* downloads: what happened to each link that was sent */
+  .jobshead{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .jobs{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;gap:8px}
+  .jobs:empty{display:none}
+  .job{border:1px solid var(--line);border-left:4px solid var(--sub);border-radius:12px;
+    padding:10px 12px;background:var(--bg);overflow-wrap:anywhere}
+  .job.tone-ok{border-left-color:var(--ok)} .job.tone-err{border-left-color:var(--err)}
+  .job.tone-warn{border-left-color:var(--warn)} .job.tone-busy{border-left-color:var(--accent)}
+  .jhead{display:flex;justify-content:space-between;gap:10px;font-size:12px;color:var(--sub)}
+  .jstate{font-weight:700;font-size:13px;color:var(--ink)}
+  .tone-ok .jstate{color:var(--ok)} .tone-err .jstate{color:var(--err)}
+  .tone-warn .jstate{color:var(--warn)} .tone-busy .jstate{color:var(--accent)}
+  .jtitle{font-size:14.5px;font-weight:600;line-height:1.35;margin-top:3px}
+  .jmsg,.jwhen{font-size:13px;color:var(--sub);margin-top:3px}
+  .jfoot{display:flex;align-items:center;gap:10px;margin-top:7px;flex-wrap:wrap}
+  .jfoot .open{margin-left:0}
+  .ghost{background:none;color:var(--ink);border:1px solid var(--line);border-radius:10px;font-weight:600;
+    font-family:inherit;font-size:14px;cursor:pointer;min-height:44px;padding:8px 16px}
+  .ghost:disabled{color:var(--sub);cursor:default}
+  .retry{margin-left:auto}
+  #retryAll{margin-top:10px;width:100%}
+
+  /* fixed bottom: toast, then the audition player stacked above the selection bar */
+  .dock{position:fixed;left:0;right:0;bottom:0;z-index:20;pointer-events:none}
+  .dock>*{pointer-events:auto}
+  .toast{display:flex;align-items:center;gap:8px;max-width:640px;margin:0 auto;
+    width:calc(100% - 24px);background:var(--ink);color:var(--card);border-radius:12px;padding:6px 8px 6px 14px;
+    font-size:14px;min-height:48px;margin-bottom:max(10px,env(safe-area-inset-bottom))}
+  .toast.bad{box-shadow:inset 5px 0 0 var(--err)}
+  .toast span{flex:1;overflow-wrap:anywhere}
+  .toast button{background:none;border:0;color:inherit;font:inherit;font-weight:700;
+    text-decoration:underline;cursor:pointer;min-height:44px;padding:0 10px}
+  .dock.has-bars .toast{margin-bottom:8px}
+  .bars{background:var(--card);border-top:1px solid var(--line);box-shadow:0 -6px 20px rgba(60,40,20,.10);
+    padding:0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+  .player{display:flex;align-items:center;gap:8px;padding:8px 10px 8px 14px}
+  .player+.selbar{border-top:1px solid var(--line)}
+  .pbtn{background:var(--accent);color:var(--accent-ink);border:0;border-radius:50%;width:44px;height:44px;
     font-size:14px;cursor:pointer;flex:0 0 auto;font-family:inherit}
   .pmeta{flex:1;min-width:0}
   .ptitle{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .pseek{width:100%;margin:3px 0 0;accent-color:var(--accent);height:16px;padding:0;background:none;border:0}
+  .pseek{width:100%;margin:0;accent-color:var(--accent);height:28px;padding:0;background:none;border:0}
   .ptime{font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums;flex:0 0 auto}
-  .pclose{background:none;border:0;color:var(--sub);font-size:15px;cursor:pointer;padding:4px;flex:0 0 auto}
-  .selbar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);
-    padding:11px max(14px,env(safe-area-inset-left)) max(11px,env(safe-area-inset-bottom));
-    display:flex;gap:10px;align-items:center;box-shadow:0 -6px 20px rgba(60,40,20,.08);z-index:20}
+  .pclose{background:none;border:0;color:var(--sub);font-size:16px;cursor:pointer;width:44px;height:44px;flex:0 0 auto}
+  .selbar{display:flex;gap:10px;align-items:center;padding:9px 14px}
   .selbar .n{flex:1;font-size:14px;font-weight:600}
-  .selbar button{margin:0;width:auto;padding:11px 16px;border-radius:10px;font-size:14.5px}
-  .selbar .ghost{background:none;color:var(--sub);border:1px solid var(--line);font-weight:600;
-    font-family:inherit;cursor:pointer}
+  .selbar button.go{margin:0;width:auto;padding:10px 16px;border-radius:10px;font-size:14.5px}
+
+  @media (max-width:420px){ .card{padding:14px} }
+  @media (max-width:360px){
+    .card{padding:12px}
+    .row{grid-template-columns:30px 48px minmax(0,1fr);gap:8px}
+    .art{width:48px} .thumb{width:48px;height:36px}
+    .play{inset:6px 2px}
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <h1>TravelGrabber</h1>
-    <button class="gear" id="gear" title="Settings" aria-label="Settings">⚙</button>
+    <button class="gear" id="gear" type="button" title="Settings" aria-label="Settings"
+      aria-expanded="false" aria-controls="settings">⚙</button>
   </header>
 
-  <div class="modes" role="tablist">
-    <button class="mode" id="tabSearch" role="tab" aria-selected="true">Search</button>
-    <button class="mode" id="tabPaste"  role="tab" aria-selected="false">Paste link</button>
+  <div class="notice" id="updateNote" role="status" hidden>
+    A newer version of the app is ready. <button class="linkbtn" id="reloadApp" type="button">Reload</button>
+  </div>
+  <div class="notice" id="offlineNote" role="status" hidden>
+    <strong>You're offline</strong>Nothing can be searched or sent until you're back online.
+  </div>
+  <div class="notice" id="pauseNote" role="status" hidden>
+    <strong id="pauseTitle"></strong><span id="pauseText"></span>
+  </div>
+  <div class="notice" id="workerNote" role="status" hidden>
+    <strong>The downloader on the Mac isn't running</strong><span id="workerText"></span>
+  </div>
+
+  <!-- ─── SETTINGS (top of the page: it's the first thing a new phone needs) ─── -->
+  <form class="card" id="settings" hidden novalidate aria-labelledby="settingsTitle">
+    <h2 id="settingsTitle">Connect to the Mac</h2>
+    <div class="field">
+      <label for="api">Webhook URL</label>
+      <input id="api" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false"
+        autocomplete="off" placeholder="https://downie.sunhouse.media">
+      <div class="hint">Must start with <strong>https://</strong></div>
+    </div>
+    <div class="field">
+      <label for="token">Token</label>
+      <input id="token" type="password" autocapitalize="off" autocorrect="off" spellcheck="false"
+        autocomplete="off" placeholder="paste the token from the Mac">
+      <div class="hint">Stored only on this device. Never in the GitHub repo.</div>
+    </div>
+    <button class="go alt" id="save" type="submit">Save and test</button>
+    <div class="msg" id="settingsMsg" role="status"></div>
+  </form>
+
+  <div class="modes" role="tablist" aria-label="Sections">
+    <button class="mode" id="tabSearch" type="button" role="tab" aria-selected="true" aria-controls="viewSearch">Search</button>
+    <button class="mode" id="tabPaste" type="button" role="tab" aria-selected="false" aria-controls="viewPaste" tabindex="-1">Paste link</button>
+    <button class="mode" id="tabJobs" type="button" role="tab" aria-selected="false" aria-controls="viewJobs" tabindex="-1" hidden>Downloads<span class="count" id="jobsCount" aria-hidden="true" hidden></span></button>
   </div>
 
   <!-- ─── SEARCH ─── -->
-  <section class="card" id="viewSearch">
+  <section class="card" id="viewSearch" role="tabpanel" aria-labelledby="tabSearch">
     <label for="q">Find music</label>
-    <form class="searchrow" id="searchForm">
+    <form class="searchrow" id="searchForm" role="search">
       <input id="q" type="search" inputmode="search" autocapitalize="off" autocorrect="off"
         placeholder="artist, album or song" enterkeyhint="search">
       <button class="go" id="searchBtn" type="submit">Search</button>
     </form>
 
-    <div class="chips" id="chips">
-      <button class="chip" data-src="youtube"    aria-pressed="true"><span class="dot" style="background:var(--yt)"></span>YouTube</button>
-      <button class="chip" data-src="soundcloud" aria-pressed="true"><span class="dot" style="background:var(--sc)"></span>SoundCloud</button>
-      <button class="chip" data-src="bandcamp"   aria-pressed="true"><span class="dot" style="background:var(--bc)"></span>Bandcamp</button>
-      <button class="chip" id="strictChip" aria-pressed="true" title="Hides music videos, reactions, karaoke and covers">Audio-first</button>
+    <div class="chips" id="chips" role="group" aria-label="Where to search">
+      <button class="chip" type="button" data-src="youtube"    aria-pressed="true"><span class="dot" style="background:var(--yt)"></span>YouTube</button>
+      <button class="chip" type="button" data-src="soundcloud" aria-pressed="true"><span class="dot" style="background:var(--sc)"></span>SoundCloud</button>
+      <button class="chip" type="button" data-src="bandcamp"   aria-pressed="true"><span class="dot" style="background:var(--bc)"></span>Bandcamp</button>
+      <button class="chip" type="button" id="strictChip" aria-pressed="true" title="Hides music videos, reactions, karaoke and covers">Audio-first</button>
     </div>
-    <div class="chips" id="typeChips" role="group" aria-label="What to search for">
-      <button class="chip" data-type="any"    aria-pressed="true">Any</button>
-      <button class="chip" data-type="artist" aria-pressed="false">Artist</button>
-      <button class="chip" data-type="album"  aria-pressed="false">Album / EP</button>
-      <button class="chip" data-type="track"  aria-pressed="false">Song</button>
+    <!-- shown only when the Mac says it can search by type ("search-types" in /health) -->
+    <div class="chips" id="typeChips" role="group" aria-label="What to search for" hidden>
+      <button class="chip" type="button" data-type="any"    aria-pressed="true">Any</button>
+      <button class="chip" type="button" data-type="artist" aria-pressed="false">Artist</button>
+      <button class="chip" type="button" data-type="album"  aria-pressed="false">Album / EP</button>
+      <button class="chip" type="button" data-type="track"  aria-pressed="false">Song</button>
     </div>
-    <div class="hint" id="strictHint">Audio-first hides music videos &amp; reactions — official audio, lyric and visualiser uploads only.</div>
+    <div class="hint" id="strictHint"></div>
 
     <div class="srcstatus" id="srcStatus"></div>
     <div class="banner" id="banner" hidden></div>
     <div class="rows" id="results"></div>
   </section>
 
-  <!-- ─── PASTE (original flow) ─── -->
-  <section class="card" id="viewPaste" hidden>
+  <!-- ─── PASTE ─── -->
+  <section class="card" id="viewPaste" role="tabpanel" aria-labelledby="tabPaste" hidden>
     <label for="url">Link to grab</label>
-    <textarea id="url" inputmode="url" autocapitalize="off" autocorrect="off"
-      placeholder="Paste a YouTube / SoundCloud / Bandcamp… link"></textarea>
-    <button class="go" id="go">Send to the mini ↧</button>
-    <div id="status"></div>
+    <textarea id="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false"
+      placeholder="Paste a YouTube, SoundCloud or Bandcamp link"></textarea>
+    <button class="go" id="go" type="button">Send to the mini</button>
+    <div class="msg" id="status" role="status"></div>
+    <ul class="jobs" id="sentList" aria-label="Links you just sent"></ul>
   </section>
 
-  <!-- ─── SETTINGS ─── -->
-  <section class="card" id="settings" hidden style="margin-top:14px">
-    <div style="margin-bottom:12px">
-      <label for="api">Webhook URL</label>
-      <input id="api" inputmode="url" placeholder="https://downie.sunhouse.media">
-      <div class="hint">Must start with <strong>https://</strong> — an http:// URL is blocked as mixed content.</div>
+  <!-- ─── DOWNLOADS (only when the Mac supports /status) ─── -->
+  <section class="card" id="viewJobs" role="tabpanel" aria-labelledby="tabJobs" hidden>
+    <div class="jobshead">
+      <h2>Sent to the Mac</h2>
+      <button class="linkbtn" id="refreshJobs" type="button">Refresh</button>
     </div>
-    <div>
-      <label for="token">Token</label>
-      <input id="token" type="password" placeholder="paste the token from the Mac">
-      <div class="hint">Stored only on this device (localStorage). Never in the GitHub repo.</div>
-    </div>
-    <button class="go" id="save" style="background:var(--ink)">Save settings</button>
+    <div class="hint" id="jobsMsg" role="status"></div>
+    <button class="ghost" id="retryAll" type="button" hidden></button>
+    <ul class="jobs" id="jobs"></ul>
   </section>
 
-  <footer>Runs yt-dlp on sunhouse-mini · paste &amp; forget</footer>
+  <footer>Runs yt-dlp on sunhouse-mini · <span id="version"></span></footer>
 </div>
 
-<div class="player" id="player" hidden>
-  <button class="pbtn" id="playPause" aria-label="Play or pause">▶</button>
-  <div class="pmeta">
-    <div class="ptitle" id="pTitle"></div>
-    <input class="pseek" id="pSeek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
+<div class="sr" id="live" aria-live="polite"></div>
+
+<div class="dock" id="dock">
+  <div class="toast" id="toast" hidden></div>
+  <div class="bars" id="bars" hidden>
+    <div class="player" id="player" hidden>
+      <button class="pbtn" id="playPause" type="button" aria-label="Play">▶</button>
+      <div class="pmeta">
+        <div class="ptitle" id="pTitle"></div>
+        <input class="pseek" id="pSeek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
+      </div>
+      <span class="ptime" id="pTime">0:00</span>
+      <button class="pclose" id="pClose" type="button" aria-label="Close player">✕</button>
+    </div>
+    <div class="selbar" id="selbar" hidden>
+      <span class="n" id="selInfo">0 selected</span>
+      <button class="ghost" id="clearSel" type="button">Clear</button>
+      <button class="go" id="dlBtn" type="button">Download</button>
+    </div>
   </div>
-  <span class="ptime" id="pTime">0:00</span>
-  <button class="pclose" id="pClose" aria-label="Close player">✕</button>
-</div>
-
-<div class="selbar" id="selbar" hidden>
-  <span class="n" id="selInfo">0 selected</span>
-  <button class="ghost" id="clearSel">Clear</button>
-  <button class="go" id="dlBtn" style="margin-top:0">Download</button>
 </div>
 
 <script src="app.js"></script>

@@ -1,14 +1,15 @@
 {
   "name": "TravelGrabber",
   "short_name": "TravelGrabber",
-  "description": "Paste a link, Downie grabs it on sunhouse-mini.",
+  "description": "Paste a link and sunhouse-mini downloads it.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "background_color": "#f4f1ea",
   "theme_color": "#2b2622",
   "icons": [
-    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" },
+    { "src": "apple-touch-icon.png", "sizes": "180x180", "type": "image/png" }
   ],
   "share_target": {
     "action": "./",
