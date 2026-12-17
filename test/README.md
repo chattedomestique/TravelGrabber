@@ -5,9 +5,9 @@ If the webhook's `/search` response drifts from what the PWA expects, **the UI r
 nothing and the browser reports no error** — so these tools exist to make the contract
 executable rather than prose.
 
-Nothing here is deployed: the Pages workflow copies only the six runtime files
-(`index.html`, `app.js`, `manifest.webmanifest`, `sw.js`, `icon.svg`, `apple-touch-icon.png`)
-into `_site`.
+None of this is part of the PWA: the Pages workflow builds its site from only the six runtime files
+(`index.html`, `app.js`, `manifest.webmanifest`, `sw.js`, `icon.svg`, `apple-touch-icon.png`). Note that GitHub
+Pages may *also* be publishing the whole repo root - see "Hosting" in the top-level README.
 
 ---
 

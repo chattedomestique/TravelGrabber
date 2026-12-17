@@ -8,7 +8,7 @@ Code that runs **on the machine that downloads** (the Mac mini), not in the PWA:
 | `tg_doctor.py` | One command that diagnoses why YouTube / Bandcamp / SoundCloud access is failing, on the real machine. |
 | `test_tg_ytdlp.py` | 103 offline tests (fake yt-dlp, fixtures, fake clocks) + 6 opt-in live ones (`TG_LIVE=1`). |
 
-Nothing here is deployed to GitHub Pages; the Pages workflow copies only the five PWA files.
+None of this is part of the PWA, and it isn't meant to be served: the Pages workflow builds its site from only the PWA files. (GitHub Pages may also be publishing the whole repo root as static files - see "Hosting" in the top-level README. They're inert there: nothing is executed, and the repo is public anyway.)
 
 ## Do this first
 

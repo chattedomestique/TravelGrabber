@@ -101,5 +101,11 @@ against what the client expects — worth running whenever the on-device half ch
 
 ## Hosting
 
-Pages is deployed by **GitHub Actions** (`.github/workflows/pages.yml`), not from a branch:
-Settings → Pages → Source → **GitHub Actions**. Every push to `main` redeploys.
+`.github/workflows/pages.yml` builds a site of just the six PWA files and deploys it on every push to `main`.
+
+> **Check this setting.** Every push also triggers GitHub's own *"pages build and deployment"* run, which only
+> exists when Settings → Pages → Source is **Deploy from a branch**. In that mode Pages publishes the **whole
+> repository root**, so `device/`, `test/` and the READMEs are served as static files too (verified: they return
+> HTTP 200 on the live site). Nothing in them is executed or secret - the repo is public - but if you want only the
+> PWA published, set Source to **GitHub Actions**. (The setting couldn't be read from the tooling that wrote this,
+> so this is inferred from the extra run and the served files.)
