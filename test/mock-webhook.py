@@ -364,6 +364,8 @@ class Handler(SimpleHTTPRequestHandler):
 
         if path == "/preview" and has("preview"):
             u = data.get("url", "")
+            if source_of(u) == "youtube":  # server contract: previews are not offered for YouTube
+                return self._json({"ok": False, "error": "preview_unsupported"}, 400)
             pid = "pv" + str(abs(hash(u)) % 10**12)
             PREVIEWS[pid] = u
             return self._json({"id": pid, "expires_in": 3600,

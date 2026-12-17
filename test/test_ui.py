@@ -226,8 +226,16 @@ def main_flow(browser):
 
     # ── audition player ───────────────────────────────────────────────────
     check("player hidden before use", not pg.is_visible("#player"))
-    check("track rows have a play button",
-          pg.evaluate("() => document.querySelectorAll('[data-play]').length") == 3)
+    # YouTube rows get no preview button (its media fetch is what fails most); SoundCloud/Bandcamp keep theirs.
+    check("previewable track rows have a play button",
+          pg.evaluate("() => document.querySelectorAll('[data-play]').length") == 2)
+    check("YouTube rows have no play button", pg.evaluate(
+        "() => [...document.querySelectorAll('.row[data-url]')].filter(r => r.dataset.url.includes('youtube.com'))"
+        ".length > 0 && [...document.querySelectorAll('.row[data-url]')]"
+        ".filter(r => r.dataset.url.includes('youtube.com')).every(r => !r.querySelector('[data-play]'))"))
+    check("YouTube rows can still be picked for download", pg.evaluate(
+        "() => [...document.querySelectorAll('.row[data-url]')].filter(r => r.dataset.url.includes('youtube.com'))"
+        ".every(r => r.querySelector('input[type=checkbox]:not(:disabled)'))"))
     check("unavailable row has no play button", pg.evaluate(
         "() => document.querySelectorAll('.row.gone [data-play]').length") == 0)
     pg.click("[data-play]")

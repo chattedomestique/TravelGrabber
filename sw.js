@@ -1,7 +1,7 @@
 // Minimal service worker: precache the app shell so the PWA installs + opens offline.
 // The webhook API (/search, /probe, /add, /status, /retry) is never cached or even touched here.
 // NOTE: bump VERSION (and APP_VERSION in app.js) on every shell change.
-const VERSION = "4";
+const VERSION = "5";
 const CACHE = "travelgrabber-pwa-v" + VERSION;
 const SHELL = ["./", "./index.html", "./app.js", "./manifest.webmanifest", "./icon.svg", "./apple-touch-icon.png"];
 const SHELL_URLS = new Set(SHELL.map((u) => new URL(u, self.location).href));

@@ -60,7 +60,10 @@ while YouTube is paused or the downloader isn't running. It polls only while the
 With an older webhook the tab is simply not there.
 
 The preview player and the Artist / Album / Song chips appear only if `/health` lists `preview`
-and `search-types`; without them those controls would do nothing.
+and `search-types`; without them those controls would do nothing. Previews are offered for SoundCloud and
+Bandcamp only: YouTube's media fetch is the step of YouTube access that fails most often, and an audition
+isn't worth a request from its ~300 videos/hour budget, so YouTube rows have no play button (they can still
+be downloaded).
 
 ## Install on your phone
 
@@ -84,6 +87,7 @@ Both are stored only in that phone's `localStorage`. **No secrets live in this r
 | `icon.svg`, `apple-touch-icon.png` | App icon (iOS needs the PNG) |
 | `.github/workflows/pages.yml` | Deploys the six runtime files to Pages on every push to `main` |
 | `test/` | Mock webhook, contract validator and browser tests — see `test/README.md` |
+| `device/` | Runs **on the downloading machine**, not in the PWA: a hardened yt-dlp access layer (circuit breaker, request budget, plain-language errors) and `tg_doctor.py`, a one-command diagnosis. See `device/README.md` |
 
 ## Development
 

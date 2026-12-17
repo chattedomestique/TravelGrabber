@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 const LS = { api: "downie.api", token: "downie.token", src: "tg.sources", strict: "tg.strict",
              type: "tg.type", server: "tg.server", seenFail: "tg.seenFail" };
 
-const APP_VERSION = "4";                          // keep in step with VERSION in sw.js
+const APP_VERSION = "5";                          // keep in step with VERSION in sw.js
 const DEFAULT_API = "https://downie.sunhouse.media";
 const SOURCE_NAMES = { youtube: "YouTube", soundcloud: "SoundCloud", bandcamp: "Bandcamp" };
 const MAX_ADD = 25;                               // server drops anything past this in one /add
@@ -515,7 +515,10 @@ function rowHtml(r, i) {
        /^\d{4}-\d{2}-\d{2}$/.test(date) ? `<span class="nw">${date}</span>` : esc(date)].filter(Boolean).join(" · ");
   const id = "c_" + i;
   const thumb = safeHttp(r.thumbnail), link = safeHttp(r.url);
-  const canPlay = supports("preview") && kind === "track" && !gone;
+  // No preview for YouTube even when the server offers previews: its media fetch is the step that fails most
+  // (HTTP 403 when extraction and download leave from different IPs), and an audition isn't worth a request
+  // from its ~300 videos/hour budget. The server refuses YouTube previews too (device/tg_ytdlp.py).
+  const canPlay = supports("preview") && kind === "track" && !gone && r.source !== "youtube";
   const note = isArtist ? "" : rowNote(r);
 
   return `
