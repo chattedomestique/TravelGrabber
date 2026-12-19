@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import ast
 import copy
+import errno
+import hashlib
 import json
 import os
 import random
@@ -44,6 +46,11 @@ import urllib.request
 from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+try:  # advisory cross-process lock for the cookie file (POSIX only)
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore
 
 __version__ = "1.0.0"
 
@@ -129,10 +136,20 @@ def clean_query(q: Any, limit: int = 200) -> Optional[str]:
 
 # ------------------------------------------------------------------ classification
 
+_URL_CREDS = re.compile(r"(?<=//)[^/?#\s]*@")  # greedy: up to the LAST '@' of the authority (a password may hold one)
+_BARE_CREDS = re.compile(r"(?<![\w/@.-])[^\s/@:]+:[^\s/]*@(?=[\w.-]+(?::\d+)?(?:/|$))")
+
+
+def redact(value: Any) -> str:
+    """Mask credentials in a URL-ish string: `scheme://user:pass@host` AND scheme-less `user:pass@host:port`."""
+    return _BARE_CREDS.sub("***@", _URL_CREDS.sub("***@", str(value)))
+
+
 HINTS = {
     "bot_check": "YouTube is bot-checking this machine's IP. Do not retry - that deepens the block. "
                  "Open youtube.com in a browser on this machine and clear any CAPTCHA, then keep "
-                 "request volume low. A throwaway account's cookies are a last resort (device/README.md).",
+                 "request volume low. Signing in (python3 device/tg_login.py) is the supported way past it - "
+                 "see device/README.md.",
     "rate_limited": "The service is throttling this IP (HTTP 429/402). Let it cool down. Per the yt-dlp FAQ "
                     "this is usually a soft block that lifts after solving a CAPTCHA in a browser on this machine.",
     "no_js_runtime": "yt-dlp found no JavaScript runtime, which YouTube needs to solve its player challenges. "
@@ -142,6 +159,11 @@ HINTS = {
                    "or set TG_REMOTE_COMPONENTS=ejs:github to let yt-dlp download it.",
     "js_challenge_failed": "yt-dlp could not solve YouTube's JS challenge, so formats may be missing. "
                            "Update yt-dlp and yt-dlp-ejs together (pip install -U 'yt-dlp[default]').",
+    "cookies_invalid": "The saved YouTube login looks expired or invalidated (YouTube rotated or revoked it), so "
+                       "requests are going out logged out. Sign in again: python3 device/tg_login.py",
+    "cookies_file_invalid": "yt-dlp rejected the saved cookies file as malformed (usually an export whose columns "
+                            "disagree, e.g. a domain without a leading dot marked 'include subdomains'). Re-create "
+                            "it: python3 device/tg_login.py (or --import FILE).",
     "client_challenge": "Bandcamp served a bot-challenge page even after impersonation. Update yt-dlp and make "
                         "sure curl_cffi is installed (pip install -U 'yt-dlp[default,curl-cffi]').",
     "impersonation_unavailable": "yt-dlp needs curl_cffi to pass Bandcamp's browser check: "
@@ -184,6 +206,7 @@ HINTS = {
 _I = re.IGNORECASE
 ERROR_RULES: List[Tuple[str, "re.Pattern[str]", bool, bool]] = [
     ("drm", re.compile(r"DRM protected", _I), False, False),
+    ("cookies_file_invalid", re.compile(r"cookies file rejected by yt-dlp", _I), False, False),
     ("bot_check", re.compile(r"confirm you.{1,3}re not a bot", _I), False, True),
     ("age_restricted", re.compile(r"confirm your age|age[- ]restricted|inappropriate for some users", _I), False, False),
     ("rate_limited", re.compile(r"HTTP Error (429|402)|Too Many Requests", _I), False, True),
@@ -224,12 +247,31 @@ CONTRIBUTING_RULES: List[Tuple[str, "re.Pattern[str]"]] = [
     ("impersonation_unavailable", re.compile(r"Impersonate target .* is not available|curl_cffi is not installed", _I)),
     ("ffmpeg_missing", re.compile(r"ffmpeg(?: and ffprobe)? not found", _I)),
     ("client_challenge", re.compile(r"client challenge", _I)),
+    ("cookies_invalid", re.compile(r"account cookies are no longer valid", _I)),
 ]
 
 # Failures that will happen again for the same input - safe to cache for a long time.
 DETERMINISTIC = frozenset({"drm", "no_formats", "not_found", "unavailable", "unsupported_url",
                            "age_restricted", "private_or_login", "geo_blocked"})
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_COOKIE_ECHO = re.compile(r"cookie file entry|Netscape format cookies file", _I)
+COOKIE_MARKER = "cookies file rejected by yt-dlp (details withheld: they contain cookie values)"
+
+
+def scrub(text: Any) -> str:
+    """Strip ANSI codes and replace every line in which yt-dlp echoes a cookie row with a fixed marker.
+
+    When yt-dlp rejects a cookies file it prints the whole offending row - VALUE INCLUDED ('invalid Netscape format
+    cookies file ...', 'skipping cookie file entry ...').  Nothing downstream may see that text: it would end up in
+    logs, /diag and the doctor output people are asked to paste.  Everything that reads yt-dlp's stderr goes through
+    this first.
+    """
+    out = []
+    for ln in _ANSI.sub("", text or "").splitlines():
+        if _COOKIE_ECHO.search(ln):
+            ln = "%s: %s" % ("ERROR" if ln.lstrip().startswith("ERROR") else "WARNING", COOKIE_MARKER)
+        out.append(ln)
+    return "\n".join(out)
 
 
 class ErrorInfo(object):
@@ -253,7 +295,7 @@ def classify(stderr: str, returncode: int = 1, timed_out: bool = False) -> Error
     carries WARNING lines about a missing JS runtime or a 429 on the watch page, and those
     explain the failure but are not the failure.  They are reported as `contributing`.
     """
-    text = _ANSI.sub("", stderr or "")
+    text = scrub(stderr)
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     errors = [ln for ln in lines if ln.startswith("ERROR")]
     contributing = [code for code, pat in CONTRIBUTING_RULES if pat.search(text)]
@@ -271,7 +313,7 @@ def classify(stderr: str, returncode: int = 1, timed_out: bool = False) -> Error
 
 def contributing_warnings(stderr: str) -> List[str]:
     """Problems that did not stop a *successful* run but degrade it (e.g. formats missing)."""
-    text = _ANSI.sub("", stderr or "")
+    text = scrub(stderr)
     return [code for code, pat in CONTRIBUTING_RULES if pat.search(text)]
 
 
@@ -284,22 +326,140 @@ def error_counts(stderr: str) -> Dict[str, int]:
     short list.
     """
     counts: Dict[str, int] = {}
-    for ln in _ANSI.sub("", stderr or "").splitlines():
+    for ln in scrub(stderr).splitlines():
         if ln.strip().startswith("ERROR"):
             code = classify(ln, 1).code
             counts[code] = counts.get(code, 0) + 1
     return counts
 
 
-def validate_cookie_file(path: str, now: Optional[float] = None) -> Dict[str, Any]:
-    """Check a Netscape cookies.txt for the mistakes that make yt-dlp reject or ignore it.
+# yt-dlp decides a YouTube session is logged in with this rule (yt_dlp/extractor/youtube/_base.py,
+# `_has_auth_cookies`, as of 2026.12.12): among the cookies a browser-like jar would SEND to
+# https://www.youtube.com/ there is a LOGIN_INFO cookie AND a non-empty one of the SAPISID family.  "Sent to
+# www.youtube.com/" means: domain youtube.com / .youtube.com / www.youtube.com, path "/", not expired.  A host-only
+# cookie for music.youtube.com or accounts.youtube.com, or one scoped to another path, does NOT count.  Mirroring
+# the rule (not just the cookie names) is what keeps "logged in" here equal to what yt-dlp concludes.
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")  # what the cookie loader (universal newlines) treats as a line end
 
-    Reports structure and domains only - cookie VALUES are never read into the result.
-    Authentication cookie *names* are deliberately not checked: Google changes them.
+
+def _lines(text: str) -> List[str]:
+    return _LINE_BREAK.split(text or "")
+
+
+AUTH_MARKER = "LOGIN_INFO"
+AUTH_SID = ("SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID")
+COOKIE_HEADERS = ("# HTTP Cookie File", "# Netscape HTTP Cookie File")
+
+
+def parse_netscape(text: str) -> List[Dict[str, Any]]:
+    """Cookie entries from a Netscape cookies.txt (7 tab-separated fields; `#HttpOnly_` marks HttpOnly)."""
+    out = []
+    for ln in _lines(text):
+        parts = ln.rstrip("\r").split("\t")
+        if len(parts) != 7 or (ln.startswith("#") and not ln.startswith("#HttpOnly_")):
+            continue
+        http_only = parts[0].startswith("#HttpOnly_")
+        try:
+            exp = int(parts[4])
+        except ValueError:
+            exp = 0
+        out.append({"domain": parts[0].replace("#HttpOnly_", "", 1), "include_subdomains": parts[1].upper() == "TRUE",
+                    "path": parts[2], "secure": parts[3].upper() == "TRUE", "expires": exp, "name": parts[5],
+                    "value": parts[6], "http_only": http_only})
+    return out
+
+
+def login_identity(text: str) -> Optional[str]:
+    """Which login a cookies.txt holds: a hash of the values of its identity cookies (LOGIN_INFO + the SAPISID family).
+
+    A refresh - yt-dlp rotating the __Secure-*PSIDTS cookies, merged back by ANY process: the service, the doctor,
+    another worker - rewrites the file but leaves these alone; signing in again changes them.  Only the hash is ever
+    kept in memory, and it is never shown or logged.
+    """
+    ids = sorted((e["name"], e["value"]) for e in parse_netscape(text)
+                 if is_youtube_domain(e["domain"]) and e["name"] in (AUTH_MARKER,) + AUTH_SID)
+    return hashlib.sha256(repr(ids).encode("utf-8", "replace")).hexdigest() if ids else None
+
+
+def is_youtube_domain(domain: str) -> bool:
+    d = (domain or "").lstrip(".").lower()
+    return d == "youtube.com" or d.endswith(".youtube.com")
+
+
+def _sent_to_youtube(e: Dict[str, Any]) -> bool:
+    """Would a cookie jar attach this cookie to a request for https://www.youtube.com/ ?"""
+    return ((e.get("domain") or "").lstrip(".").lower() in ("youtube.com", "www.youtube.com")
+            and (e.get("path") or "/") == "/")
+
+
+def auth_status(entries: List[Dict[str, Any]], now: Optional[float] = None) -> Dict[str, Any]:
+    """Would yt-dlp treat these cookies as a logged-in YouTube session?  Reports which half is missing.
+
+    A session cookie (expires 0/None) counts as valid; an expired one does not.  `value` is only consulted for the
+    SAPISID family (yt-dlp ignores an empty one); a missing `value`/`path` key is treated as present / "/".
+    """
+    now = time.time() if now is None else now
+    live = [e for e in entries if _sent_to_youtube(e) and (not e.get("expires") or e["expires"] > now)]
+    names = {e["name"]: e for e in live}
+    sid = [n for n in AUTH_SID if n in names and names[n].get("value", "x") != ""]
+    missing = ([] if AUTH_MARKER in names else [AUTH_MARKER]) + ([] if sid else ["SAPISID"])
+    expiries = [names[n]["expires"] for n in ([AUTH_MARKER] + sid) if n in names and names[n].get("expires")]
+    return {"authenticated": not missing, "missing": missing,
+            "expires": min(expiries) if expiries and not missing else None}
+
+
+def to_netscape(cookies: List[Dict[str, Any]], domain_ok=is_youtube_domain) -> str:
+    """Render CDP-style cookie dicts (name, value, domain, path, expires, httpOnly, secure) as cookies.txt.
+
+    Only domains passing `domain_ok` are written - YouTube's, by default.  Google-wide cookies (.google.com)
+    are deliberately left out: yt-dlp never reads them, so the file has no reason to hold them.
+    """
+    rows = ["# Netscape HTTP Cookie File", "# Written by tg_login.py. Treat it like a password."]
+    for c in cookies:
+        dom, name, val = c.get("domain", ""), str(c.get("name", "")), str(c.get("value", ""))
+        if not domain_ok(dom) or not name or any(ch in name + val for ch in "\t\r\n"):
+            continue
+        exp = c.get("expires")
+        exp = int(exp) if isinstance(exp, (int, float)) and exp > 0 and not c.get("session") else 0
+        rows.append("\t".join([("#HttpOnly_" if c.get("httpOnly") else "") + dom,
+                               "TRUE" if dom.startswith(".") else "FALSE", c.get("path") or "/",
+                               "TRUE" if c.get("secure") else "FALSE", str(exp), name, val]))
+    return "\n".join(rows) + "\n"
+
+
+def _row_problems(text: str) -> Tuple[int, int, int]:
+    """(malformed rows, rows whose include-subdomains flag disagrees with the leading dot, non-numeric expiries).
+
+    The second kind makes yt-dlp (via CPython's cookie loader) refuse the WHOLE file; the other two are skipped
+    with a warning.  Only counts are returned: yt-dlp echoes the offending row, value included, and so must not we.
+    """
+    bad_shape = bad_flag = bad_expiry = 0
+    for ln in _lines(text):
+        if not ln.strip() or (ln.startswith("#") and not ln.startswith("#HttpOnly_")):
+            continue
+        parts = ln.rstrip("\r").split("\t")
+        if len(parts) != 7:
+            bad_shape += 1
+            continue
+        dom = parts[0].replace("#HttpOnly_", "", 1)
+        if (parts[1] == "TRUE") != dom.startswith("."):  # exactly as CPython's loader compares it: 'true' is FALSE there
+            bad_flag += 1
+        try:
+            int(parts[4])
+        except ValueError:
+            bad_expiry += 1
+    return bad_shape, bad_flag, bad_expiry
+
+
+def validate_cookie_file(path: str, now: Optional[float] = None) -> Dict[str, Any]:
+    """Check a cookies.txt for the mistakes that make yt-dlp reject, ignore, or silently not log in with it.
+
+    Reports structure, counts and *which* auth cookie is missing - never a cookie VALUE, and never any text from the
+    file (a diagnostic someone pastes into a chat must not be able to leak a credential, whatever the file holds).
     """
     now = time.time() if now is None else now
     res: Dict[str, Any] = {"ok": False, "problems": [], "warnings": [], "total": 0, "expired": 0,
-                           "youtube_cookies": 0}
+                           "youtube_cookies": 0, "authenticated": False, "login_expires": None}
     try:
         st = os.stat(path)
         with open(path, "rb") as fh:
@@ -308,40 +468,49 @@ def validate_cookie_file(path: str, now: Optional[float] = None) -> Dict[str, An
         res["problems"].append("cannot read %s: %s" % (path, exc.strerror or exc))
         return res
     text = raw.decode("utf-8", "replace")
-    first = text.splitlines()[0].strip() if text.strip() else ""
-    if first not in ("# HTTP Cookie File", "# Netscape HTTP Cookie File"):
+    first = _lines(text)[0].strip() if text.strip() else ""
+    if first not in COOKIE_HEADERS:
         res["problems"].append("first line must be '# HTTP Cookie File' or '# Netscape HTTP Cookie File' "
-                               "(yt-dlp rejects the file otherwise); got %r" % first[:40])
+                               "(yt-dlp rejects the file otherwise); this file starts with a %d-character line "
+                               "that is neither" % len(first))
     if b"\r" in raw and os.linesep == "\n":
         res["warnings"].append("file has CRLF line endings; convert to LF on macOS/Linux")
-    domains = set()
-    for ln in text.splitlines():
-        parts = ln.split("\t")
-        if len(parts) != 7 or (ln.startswith("#") and not ln.startswith("#HttpOnly_")):
-            continue
-        res["total"] += 1
-        dom = parts[0].replace("#HttpOnly_", "").lstrip(".").lower()
-        domains.add(dom)
-        if dom.endswith(("youtube.com", "google.com")):
-            try:
-                exp = int(parts[4])
-            except ValueError:
-                exp = 0
-            if exp and exp < now:
-                res["expired"] += 1
-            else:
-                res["youtube_cookies"] += 1
-    res["domains"] = sorted(domains)[:12]
-    if not res["total"]:
+    bad_shape, bad_flag, bad_expiry = _row_problems(text)
+    if bad_flag:
+        res["problems"].append("%d row(s) mark 'include subdomains' inconsistently with the leading dot of the domain "
+                               "(e.g. 'youtube.com' + TRUE); yt-dlp refuses the whole file for that" % bad_flag)
+    if bad_shape or bad_expiry:
+        res["warnings"].append("%d malformed row(s) will be skipped by yt-dlp (need 7 tab-separated fields and a "
+                               "numeric expiry)" % (bad_shape + bad_expiry))
+    entries = parse_netscape(text)
+    res["total"] = len(entries)
+    yt = [e for e in entries if is_youtube_domain(e["domain"])]
+    res["expired"] = sum(1 for e in yt if e["expires"] and e["expires"] < now)
+    res["youtube_cookies"] = len(yt) - res["expired"]
+    others = {e["domain"].lstrip(".").lower() for e in entries if not is_youtube_domain(e["domain"])}
+    res["other_sites"] = len(others)
+    if others:
+        res["warnings"].append("contains cookies for %d other site(s); only youtube.com is needed - "
+                               "`tg_login.py --import` strips the rest" % len(others))
+    auth = auth_status(entries, now)
+    res["authenticated"], res["login_expires"] = auth["authenticated"], auth["expires"]
+    if not entries:
         res["problems"].append("no cookie lines found (expected 7 tab-separated fields per line)")
     elif not res["youtube_cookies"]:
-        res["problems"].append("no unexpired youtube.com/google.com cookies" +
-                               (" (all %d are expired - re-export)" % res["expired"] if res["expired"] else ""))
+        res["problems"].append("no unexpired youtube.com cookies" +
+                               (" (all %d are expired - sign in again)" % res["expired"] if res["expired"] else ""))
+    elif not auth["authenticated"]:
+        res["problems"].append("not a logged-in session: yt-dlp needs %s among the cookies sent to www.youtube.com "
+                               "(.youtube.com, path /) and treats this as logged out"
+                               % " and ".join(auth["missing"] if "SAPISID" not in auth["missing"]
+                                              else [m if m != "SAPISID" else "one of SAPISID/__Secure-3PAPISID"
+                                                    for m in auth["missing"]]))
+    if auth["expires"]:
+        res["login_days_left"] = int((auth["expires"] - now) // 86400)
+        if res["login_days_left"] < 14:
+            res["warnings"].append("the login expires in %d days; sign in again before then" % res["login_days_left"])
     if st.st_mode & 0o077:
         res["warnings"].append("file is readable by other users; chmod 600 it - these are login credentials")
-    res["age_days"] = int((now - st.st_mtime) // 86400)
-    if res["age_days"] > 60:
-        res["warnings"].append("exported %d days ago; if sign-in errors return, re-export" % res["age_days"])
     res["ok"] = not res["problems"]
     return res
 
@@ -422,6 +591,14 @@ class TTLCache(object):
             while len(self._d) > self.maxsize:
                 self._d.popitem(last=False)
 
+    def drop_if(self, pred) -> int:
+        """Forget every entry for which pred(key, value) is true; returns how many."""
+        with self._lock:
+            dead = [k for k, (_, v) in self._d.items() if pred(k, v)]
+            for k in dead:
+                del self._d[k]
+            return len(dead)
+
     def stats(self) -> Dict[str, int]:
         with self._lock:
             return {"size": len(self._d), "hits": self.hits, "misses": self.misses}
@@ -475,15 +652,57 @@ class Breaker(object):
         self._lock = threading.Lock()
         self._s: Dict[str, Dict[str, Any]] = {}
         self._trial: Dict[str, float] = {}
+        self._loaded_sig: Optional[Tuple[int, int, int]] = None
         self._load()
+
+    @staticmethod
+    def _file_sig(path: Optional[str]) -> Optional[Tuple[int, int, int]]:
+        try:
+            st = os.stat(path or "")
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    def _maybe_reload(self) -> None:
+        """Pick up a change another process made (tg_doctor --reset-breaker, tg_login clearing a pause).
+
+        Without this a running service keeps its in-memory copy and quietly writes it back over the file, so a
+        reset would need a restart.  Call with the lock held.
+        """
+        if self.path and self._file_sig(self.path) != self._loaded_sig:
+            trial, self._s = self._trial, {}
+            self._load()
+            # a trial that is in flight stays in flight (or a second request would go out), unless the change closed it
+            self._trial = {k: t for k, t in trial.items() if self._s.get(k, {}).get("open_until")}
+
+    def reset(self, *keys: str) -> bool:
+        """Forget the pause for `keys` (all hosts if none are given) and persist that.  False if it could not be saved."""
+        with self._lock:
+            self._maybe_reload()
+            for k in (keys or list(self._s)):
+                self._s.pop(k, None)
+                self._trial.pop(k, None)
+            return self._save()
+
+    def mark_expired(self, key: str, expired: bool = True) -> None:
+        """Remember that the pause on `key` is (also) because the saved login stopped working.
+
+        It lives in the breaker's own state, so it survives a restart and every way of ending a pause
+        (a success, reset(), a new login) ends it too.
+        """
+        with self._lock:
+            self._maybe_reload()
+            self._state(key)["expired"] = bool(expired)
+            self._save()
 
     def _state(self, key: str) -> Dict[str, Any]:
         return self._s.setdefault(key, {"fails": 0, "trips": 0, "open_until": 0.0,
-                                        "last_code": "", "last_at": 0.0, "opened_at": 0.0})
+                                        "last_code": "", "last_at": 0.0, "opened_at": 0.0, "expired": False})
 
     def allow(self, key: str) -> Tuple[bool, float]:
         """(allowed, seconds_until_retry)."""
         with self._lock:
+            self._maybe_reload()
             s, now = self._state(key), self.clock()
             if s["open_until"] and now < s["open_until"]:
                 return False, s["open_until"] - now
@@ -495,11 +714,12 @@ class Breaker(object):
 
     def record(self, key: str, ok: bool, blocking: bool = False, code: str = "") -> None:
         with self._lock:
+            self._maybe_reload()
             s, now = self._state(key), self.clock()
             was_trial = key in self._trial
             self._trial.pop(key, None)
             if ok:
-                s.update(fails=0, trips=0, open_until=0.0, opened_at=0.0)
+                s.update(fails=0, trips=0, open_until=0.0, opened_at=0.0, expired=False)
             elif blocking:
                 s["fails"] += 1
                 s["last_code"], s["last_at"] = code, now
@@ -513,16 +733,19 @@ class Breaker(object):
 
     def snapshot(self) -> Dict[str, Dict[str, Any]]:
         with self._lock:
+            self._maybe_reload()
             now = self.clock()
             return {k: {"open": bool(v["open_until"] and now < v["open_until"]),
                         "retry_after": max(0, int(v["open_until"] - now)) if v["open_until"] else 0,
                         "fails": v["fails"], "trips": v["trips"],
-                        "last_code": v["last_code"], "last_at": v["last_at"], "opened_at": v.get("opened_at", 0.0)}
+                        "last_code": v["last_code"], "last_at": v["last_at"], "opened_at": v.get("opened_at", 0.0),
+                        "expired": bool(v.get("expired", False))}
                     for k, v in self._s.items()}
 
     def _load(self) -> None:
         if not self.path:
             return
+        self._loaded_sig = self._file_sig(self.path)  # stat BEFORE reading: a write in between just reloads next time
         try:
             with open(self.path) as fh:
                 raw = json.load(fh)
@@ -530,21 +753,30 @@ class Breaker(object):
                 self._s[k] = {"fails": int(v.get("fails", 0)), "trips": int(v.get("trips", 0)),
                               "open_until": float(v.get("open_until", 0.0)),
                               "last_code": str(v.get("last_code", "")), "last_at": float(v.get("last_at", 0.0)),
-                              "opened_at": float(v.get("opened_at", 0.0))}
+                              "opened_at": float(v.get("opened_at", 0.0)), "expired": bool(v.get("expired", False))}
         except (OSError, ValueError, TypeError, AttributeError):
             self._s = {}
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
+        """Persist; best-effort (a request is never failed over it) but it says whether it worked."""
         if not self.path:
-            return
+            return True
+        tmp = None
         try:
             d = os.path.dirname(self.path) or "."
             fd, tmp = tempfile.mkstemp(dir=d, prefix=".breaker-")
             with os.fdopen(fd, "w") as fh:
                 json.dump(self._s, fh)
             os.replace(tmp, self.path)
+            self._loaded_sig = self._file_sig(self.path)  # our own write is not "another process's change"
+            return True
         except OSError:
-            pass  # persistence is best-effort; never fail a request over it
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            return False
 
 
 class Budget(object):
@@ -740,12 +972,105 @@ def version_age_days(version: Optional[str], today: Optional[float] = None) -> O
 
 # ------------------------------------------------------------------------- Runner
 
-def default_state_dir() -> str:
-    if os.environ.get("TG_STATE_DIR"):
-        return os.path.expanduser(os.environ["TG_STATE_DIR"])
+def default_state_dir(env: Optional[Dict[str, str]] = None) -> str:
+    """Where the service keeps its state (and the saved YouTube login).  `env` lets a CLI ask what the SERVICE's
+    environment (the LaunchAgent plist) resolves to, instead of its own shell's."""
+    env = os.environ if env is None else env
+    if env.get("TG_STATE_DIR"):
+        return os.path.expanduser(env["TG_STATE_DIR"])
     if sys.platform == "darwin":
         return os.path.expanduser("~/Library/Application Support/travelgrabber")
     return os.path.expanduser("~/.local/state/travelgrabber")
+
+
+@contextmanager
+def cookie_lock(master: str, thread_lock: Optional["threading.Lock"] = None, wait: float = 10.0) -> Iterator[bool]:
+    """Serialise access to the saved login across threads AND processes (the service, the doctor, tg_login).
+
+    Advisory: it waits up to `wait` seconds for the other holder and then goes ahead WITHOUT the lock (yielding
+    False) rather than ever hanging or failing a download over it - the signature check in the merge is the
+    backstop.  The lock file sits next to the login so every process that can reach the login reaches the lock.
+    """
+    if thread_lock is not None:
+        thread_lock.acquire()
+    fd: Optional[int] = None
+    held = False
+    try:
+        if fcntl is not None and master:
+            try:
+                fd = os.open(master + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+                deadline = time.monotonic() + wait
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        held = True
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EAGAIN, errno.EACCES) or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.05)
+            except OSError:
+                if fd is not None:
+                    os.close(fd)
+                fd = None
+        yield held
+    finally:
+        if fd is not None:
+            if held:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+        if thread_lock is not None:
+            thread_lock.release()
+
+
+_RUN_DIR = re.compile(r"^cookies-run-(\d+)-")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0 or not hasattr(os, "kill") or sys.platform == "win32":
+        return pid > 0
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # it exists, it just isn't ours
+    except (OSError, OverflowError, ValueError):  # (an absurd pid in a stray directory name is not a live process)
+        return False
+    return True
+
+
+def _jar_is_whole(data: bytes) -> bool:
+    """A cookie jar yt-dlp finished writing: it ends with a newline and every cookie row has 7 fields.
+
+    yt-dlp rewrites its --cookies file in place on exit, so a write cut off by a full disk or a kill leaves a jar
+    that ends mid-row - and that must never replace a working login.
+    """
+    if not data.endswith(b"\n"):
+        return False
+    for ln in _lines(data.decode("utf-8", "replace")):
+        if not ln.strip() or (ln.startswith("#") and not ln.startswith("#HttpOnly_")):
+            continue
+        if ln.count("\t") != 6:
+            return False
+    return True
+
+
+# Login-dependent failures are cached for hours; a new login must not be answered from that cache.
+_LOGIN_DEPENDENT = ("age_restricted", "private_or_login")
+
+
+class _CookieRun(object):
+    """One YouTube run's private cookie copy.  `discard` is True until the process has exited normally: a run that
+    was killed (timeout, signal) or never started may have left a half-written copy, which says nothing about
+    whether the login is still good."""
+    __slots__ = ("path", "discard")
+
+    def __init__(self, path: Optional[str]):
+        self.path, self.discard = path, True
 
 
 class Runner(object):
@@ -773,6 +1098,13 @@ class Runner(object):
         self.budgets = budgets if budgets is not None else {"youtube": Budget()}
         self.sleep = sleep
         self._lock = threading.Lock()
+        self._cookie_lock = threading.Lock()
+        self._cookie_health: Dict[str, Any] = {}
+        self._known_sig: Optional[Tuple[int, int, int]] = None  # the saved file as this process last saw/wrote it
+        self._known_identity: Optional[str] = None  # ... and which LOGIN it held (see login_identity)
+        self._sig_seen = False
+        self._last_sweep = time.monotonic()
+        self._sweep_cookie_copies()
         self._flight_guard = threading.Lock()
         self._flight: Dict[Any, List[Any]] = {}
         self._last: Dict[str, Dict[str, Any]] = {}
@@ -781,7 +1113,7 @@ class Runner(object):
     @staticmethod
     def _prepare_state_dir(path: str) -> Tuple[str, bool]:
         try:
-            os.makedirs(path, exist_ok=True)
+            os.makedirs(path, mode=0o700, exist_ok=True)  # it holds a login: private if WE create it
             if os.access(path, os.W_OK):
                 return path, True
         except OSError:
@@ -803,7 +1135,8 @@ class Runner(object):
                 del env[k]
         return env
 
-    def _base_args(self, family: str, heavy: bool = False, bulk: bool = False) -> List[str]:
+    def _base_args(self, family: str, heavy: bool = False, bulk: bool = False,
+                   cookies: Optional[str] = None) -> List[str]:
         a: List[str] = ["--ignore-config"] if self.ignore_config else []
         a += ["--no-color", "--no-progress", "--socket-timeout", "20", "--retries", "2",
               "--extractor-retries", "2", "--fragment-retries", "4", "--retry-sleep", "exp=2:30",
@@ -821,13 +1154,224 @@ class Runner(object):
         elif self.proxy != "inherit":
             a += ["--proxy", self.proxy]
         if family == "youtube":
-            if self.cookies and os.path.isfile(self.cookies):
-                a += ["--cookies", self.cookies]
+            if cookies:  # a private per-run copy - see _cookie_session
+                a += ["--cookies", cookies]
             if heavy:
                 a += ["--sleep-requests", "0.75"]
             if bulk:  # many videos in one process: the wiki recommends 5-10 s between downloads
                 a += ["--sleep-interval", "5", "--max-sleep-interval", "10"]
         return a
+
+    # ---- the YouTube login (cookies) -------------------------------------------
+
+    def default_cookie_path(self) -> str:
+        return os.path.join(self.state_dir, "youtube-cookies.txt")
+
+    def cookie_file(self) -> str:
+        """The master cookie file: TG_COOKIES if set, else the one tg_login.py writes - but only if it exists.
+
+        Looked up on every call, so signing in takes effect without restarting the service.
+        """
+        if self.cookies:
+            return self.cookies if os.path.isfile(self.cookies) else ""
+        p = self.default_cookie_path()
+        return p if os.path.isfile(p) else ""
+
+    def _cookie_guard(self, master: str):
+        return cookie_lock(master, self._cookie_lock)
+
+    def _maybe_sweep(self) -> None:
+        if time.monotonic() - self._last_sweep >= 600.0:
+            self._last_sweep = time.monotonic()
+            self._sweep_cookie_copies()
+
+    def _sweep_cookie_copies(self, stale: float = 600.0, orphan: float = 86400.0) -> None:
+        """Delete credential copies a crashed or killed process left in the state dir.
+
+        A run's private copy lives in `cookies-run-<pid>-xxxx/`.  It is swept only when that process is gone (or
+        after `orphan` seconds, in case the pid was reused): a download can legitimately run for many minutes, and
+        another Runner (the doctor, `tg_ytdlp.py status`, a restart) must never pull a live run's copy away.  The
+        short-lived `.cookies-*` / `.youtube-cookies-*` temp files, and copies from older naming, go after `stale`.
+        Every entry is handled on its own, so one that vanishes or can't be removed never stops the rest.
+        """
+        try:
+            names = os.listdir(self.state_dir)
+        except OSError:
+            return
+        now = time.time()
+        for name in names:
+            path = os.path.join(self.state_dir, name)
+            try:
+                age = now - os.lstat(path).st_mtime
+                m = _RUN_DIR.match(name)
+                if m:
+                    pid = int(m.group(1))
+                    if (pid == os.getpid() or _pid_alive(pid)) and age < orphan:
+                        continue
+                elif name.startswith(("cookies-run-", ".cookies-", ".youtube-cookies-")):
+                    if age < stale:
+                        continue
+                else:
+                    continue
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+            except OSError:
+                continue
+
+    @staticmethod
+    def _signature(path: str) -> Optional[Tuple[int, int, int]]:
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _atomic_write(path: str, data: bytes) -> None:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".cookies-")
+        try:
+            with os.fdopen(fd, "wb") as fh:  # mkstemp creates it 0600
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:  # (Ctrl-C too: the temp file holds the whole login)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _make_run_copy(self, data: bytes) -> str:
+        """A private copy of the login for ONE yt-dlp run, inside its own 0700 directory.
+
+        yt-dlp re-creates its --cookies file on exit even if it vanished, with the umask's mode (0644); inside a
+        private directory that file is still unreachable by other users.  The directory name carries our pid so the
+        sweep never touches a run that is still going.
+        """
+        d = tempfile.mkdtemp(prefix="cookies-run-%d-" % os.getpid(), dir=self.state_dir)  # 0700
+        path = os.path.join(d, "cookies.txt")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                out = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with out:
+                out.write(data)
+        except BaseException:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+        return path
+
+    @contextmanager
+    def _cookie_session(self, family: str) -> Iterator[_CookieRun]:
+        """Hand yt-dlp a private COPY of the cookie file, and merge it back only if it is still a login.
+
+        Why: yt-dlp rewrites its cookie file when it exits, with whatever the jar then holds - including the
+        effect of YouTube clearing the session (measured: LOGIN_INFO and SAPISID were gone afterwards).  Pointed at
+        the real file, one bad moment would destroy the login, and two concurrent runs could interleave their
+        writes.  With a copy, a run that ends logged out cannot damage the saved login, and a run that ends
+        logged in contributes its refreshed cookies atomically.
+        """
+        master = self.cookie_file() if family == "youtube" else ""
+        tmp: Optional[str] = None
+        had_auth = False
+        sig: Optional[Tuple[int, int, int]] = None
+        if master:
+            self._maybe_sweep()
+            try:
+                with self._cookie_guard(master):
+                    sig = self._signature(master)
+                    with open(master, "rb") as src:
+                        data = src.read()
+                    had_auth = auth_status(parse_netscape(data.decode("utf-8", "replace")))["authenticated"]
+                    tmp = self._make_run_copy(data)
+            except OSError:  # unreadable cookies must not take downloads down with them: run logged out
+                tmp = None
+                self._cookie_health = {"state": "unreadable", "at": time.time()}
+        run = _CookieRun(tmp)
+        try:
+            yield run
+        finally:
+            if tmp:
+                try:
+                    if not run.discard:
+                        self._merge_cookies(master, tmp, had_auth, sig)
+                finally:
+                    shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
+
+    def _merge_cookies(self, master: str, tmp: str, had_auth: bool, sig: Optional[Tuple[int, int, int]]) -> None:
+        try:
+            with open(tmp, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            return
+        if not _jar_is_whole(data):
+            return  # a save that was cut off says nothing about the login, and must not replace it
+        now_auth = auth_status(parse_netscape(data.decode("utf-8", "replace")))["authenticated"]
+        health = "ok" if now_auth else ("expired" if had_auth else "logged_out")
+        try:
+            with self._cookie_guard(master):
+                if self._signature(master) != sig:
+                    # The master changed while this run was going: the person signed in again, or another run
+                    # already merged.  This run holds an OLDER jar, so it must not overwrite the newer one - and
+                    # its verdict is about a session that is no longer the saved one, so health is left alone.
+                    return
+                if now_auth:
+                    try:
+                        with open(master, "rb") as fh:
+                            current = fh.read()
+                    except OSError:
+                        current = b""
+                    if data != current:  # YouTube refreshed some cookies during this run
+                        self._atomic_write(master, data)
+                        with self._lock:  # (our own write is not a "new login")
+                            self._known_sig = self._signature(master)
+                            self._known_identity = login_identity(data.decode("utf-8", "replace"))
+                # else: the run ended logged out. Keep the saved login untouched - if it is truly dead
+                # nothing is lost, and if the moment was transient it is still there for the next run.
+        except OSError:
+            pass
+        self._cookie_health = {"state": health, "at": time.time()}
+
+    @staticmethod
+    def _read_identity(master: str) -> Optional[str]:
+        try:
+            with open(master, "rb") as fh:
+                return login_identity(fh.read(2_000_000).decode("utf-8", "replace"))
+        except OSError:
+            return None
+
+    def _notice_login_change(self, family: str) -> None:
+        """A DIFFERENT login appearing on disk since this process last looked is new evidence.
+
+        The pause, the 'login expired' verdict and any cached 'needs a signed-in account' answers were all decided
+        WITHOUT it, so they are dropped: the next request runs with the new login straight away instead of sitting
+        out a pause (up to two hours) that the person has just fixed.  A mere refresh of the same login - by this
+        process or by ANY other (the doctor, another worker) - rewrites the file but is not a new login and changes
+        nothing, which is why this compares the login's identity and not the file's size or timestamp.
+        """
+        if family != "youtube":
+            return
+        master = self.cookie_file()
+        sig = self._signature(master) if master else None
+        with self._lock:
+            if self._sig_seen and sig == self._known_sig:
+                return  # the file has not been touched (the common case costs two stat calls)
+        identity = self._read_identity(master) if master else None
+        with self._lock:
+            first, known = not self._sig_seen, self._known_identity
+            self._known_sig, self._known_identity, self._sig_seen = sig, identity, True
+        if first or identity is None or identity == known:
+            return
+        self._cookie_health = {}
+        self.breaker.reset("youtube", "youtube:search")
+        self.cache.drop_if(lambda k, v: isinstance(v, Outcome) and not v.ok and v.family == "youtube"
+                           and v.code in _LOGIN_DEPENDENT)
 
     # ---- process execution ----------------------------------------------------
 
@@ -857,6 +1401,15 @@ class Runner(object):
                 out, err = proc.communicate(timeout=5)
             except (subprocess.TimeoutExpired, ValueError):
                 out, err = b"", b""
+        except BaseException:  # Ctrl-C, SystemExit, a signal handler's exception: don't leave yt-dlp running
+            self._kill_group(proc)
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    if pipe:
+                        pipe.close()
+                except OSError:
+                    pass
+            raise
         return (proc.returncode if proc.returncode is not None else -9,
                 out.decode("utf-8", "replace"), err.decode("utf-8", "replace"),
                 timed_out, time.monotonic() - t0)
@@ -899,6 +1452,7 @@ class Runner(object):
         Order matters: cache -> circuit breaker -> budget -> pacing -> spawn.  A cached answer is
         served even while a host is paused; nothing that is paused or over budget ever spawns.
         """
+        self._notice_login_change(family)
         if cache_key is not None:
             hit = self.cache.get(cache_key)
             if hit is not None:
@@ -910,10 +1464,12 @@ class Runner(object):
         allowed, wait = self.breaker.allow(bkey)
         if not allowed:
             return Outcome.fail("circuit_open", "%s is paused for ~%d s after repeated blocks" % (family, wait),
-                                retryable=True, retry_after=wait, family=family)
+                                retryable=True, retry_after=wait, family=family,
+                                warnings=["cookies_invalid"] if (family == "youtube" and (
+                                    self._cookie_health.get("state") == "expired"
+                                    or self.breaker.snapshot().get(bkey, {}).get("expired"))) else [])
 
         budget = self.budgets.get(family) if mode != "search" else None  # flat search is not a "video"
-        argv = [self.tools.ytdlp] + self._base_args(family, heavy, bulk) + mode_args + ["--", target]
         outcome: Optional[Outcome] = None
         recorded = False
         try:
@@ -926,7 +1482,10 @@ class Runner(object):
                         break
                 try:
                     with self.pacer.slot(family):
-                        rc, out, err, timed_out, elapsed = self._spawn(argv, timeout)
+                        with self._cookie_session(family) as ck:
+                            argv = [self.tools.ytdlp] + self._base_args(family, heavy, bulk, ck.path) + mode_args + ["--", target]
+                            rc, out, err, timed_out, elapsed = self._spawn(argv, timeout)
+                            ck.discard = timed_out or rc < 0  # a killed run's copy proves nothing
                 except OSError as exc:  # vanished, lost its exec bit, bad interpreter in the shebang...
                     outcome = Outcome.fail("tool_missing", "cannot run %s: %s" % (self.tools.ytdlp, exc), family=family)
                     break
@@ -942,10 +1501,13 @@ class Runner(object):
                 if info.code == "media_forbidden" and family == "youtube":
                     info.blocks = True  # every download will 403 until the cause is fixed; stop spending requests
                 outcome = Outcome(False, info.code, info.message, info.hint, info.retryable, elapsed=elapsed,
-                                  warnings=info.contributing, stderr_tail=err[-1200:], attempts=attempt,
+                                  warnings=info.contributing, stderr_tail=scrub(err)[-1200:], attempts=attempt,
                                   family=family)
                 if info.blocks:  # never retry into a block: it makes the block worse
                     self.breaker.record(bkey, ok=False, blocking=True, code=info.code)
+                    if family == "youtube" and (self._cookie_health.get("state") == "expired"
+                                                or "cookies_invalid" in info.contributing):
+                        self.breaker.mark_expired(bkey)  # so a restart does not forget WHY it is paused
                     recorded = True
                     outcome.retry_after = self.breaker.snapshot().get(bkey, {}).get("retry_after", 0)
                     outcome.retryable = outcome.retry_after > 0
@@ -992,7 +1554,7 @@ class Runner(object):
                 return Outcome(True, data=data, warnings=warns, elapsed=elapsed, attempts=attempt,
                                family=family, meta=dict(meta, partial=rc != 0) if rc != 0 else meta)
             return Outcome.fail("bad_output", "yt-dlp exited 0 but printed no JSON", elapsed=elapsed,
-                                stderr_tail=err[-1200:], attempts=attempt, family=family) if rc == 0 else None
+                                stderr_tail=scrub(err)[-1200:], attempts=attempt, family=family) if rc == 0 else None
         # download: yt-dlp printed the final path(s) via --print after_move:filepath
         root = os.path.realpath(dest_dir or ".")
         files = []
@@ -1004,7 +1566,7 @@ class Runner(object):
             return Outcome(True, data={"files": files}, warnings=warns, elapsed=elapsed, attempts=attempt,
                            family=family, meta=dict(meta, partial=True) if rc != 0 else meta)
         return Outcome.fail("bad_output", "download reported success but no file was found", elapsed=elapsed,
-                            stderr_tail=err[-1200:], attempts=attempt, family=family) if rc == 0 else None
+                            stderr_tail=scrub(err)[-1200:], attempts=attempt, family=family) if rc == 0 else None
 
     # ---- public operations ----------------------------------------------------
 
@@ -1202,13 +1764,14 @@ class Runner(object):
         return caps
 
     def cookies_status(self) -> Dict[str, Any]:
-        """Is a cookie file configured, and is it one yt-dlp will accept?  Never exposes values."""
-        info: Dict[str, Any] = {"configured": bool(self.cookies)}
-        if self.cookies:
-            info["path"] = self.cookies
-            info["exists"] = os.path.isfile(self.cookies)
-            if info["exists"]:
-                info["validation"] = validate_cookie_file(self.cookies)
+        """Is there a YouTube login, and will yt-dlp accept it?  Never exposes values."""
+        self._notice_login_change("youtube")
+        master = self.cookie_file()
+        info: Dict[str, Any] = {"configured": bool(self.cookies), "path": master or self.cookies or self.default_cookie_path(),
+                                "exists": bool(master), "auto_detected": bool(master and not self.cookies),
+                                "health": dict(self._cookie_health)}
+        if master:
+            info["validation"] = validate_cookie_file(master)
         return info
 
     def status(self, deep: bool = False) -> Dict[str, Any]:
@@ -1218,7 +1781,7 @@ class Runner(object):
             "tools": {"yt-dlp": t.ytdlp, "ffmpeg": t.ffmpeg,
                       "js_runtime": ({"name": t.js[0], "path": t.js[1], "version": t.js[2]} if t.js else None),
                       "problems": t.problems},
-            "proxy_mode": self.proxy, "remote_components": self.remote_components or None,
+            "proxy_mode": redact(self.proxy), "remote_components": self.remote_components or None,
             "force_ipv4": self.force_ipv4, "preview_sources": list(self.preview_sources),
             "cookies": self.cookies_status(), "state_dir": self.state_dir,
             "state_persistent": self.state_persistent,
@@ -1246,6 +1809,10 @@ PLAIN = {  # <= 200 chars, no yt-dlp output, no file paths
     "rate_limited": "YouTube is limiting requests from the Mac right now, so downloads are on hold.",
     "media_forbidden": "YouTube refused to hand over the audio (HTTP 403).",
     "budget_exhausted": "Too many YouTube checks this hour. It will work again shortly.",
+    "login_expired": "YouTube asked for a bot check and the saved YouTube login on the Mac looks expired. Signing in "
+                     "again on the Mac should fix it.",
+    "circuit_open": "YouTube downloads are on hold after repeated blocks. The Mac will try again by itself.",
+    "cookies_file_invalid": "The saved YouTube login file on the Mac is damaged. It needs signing in again on the Mac.",
     "drm": "This track is label-protected (DRM), so it can't be saved.",
     "no_formats": "Nothing downloadable here - it may be purchase-only, unreleased or geo-blocked.",
     "unavailable": "This link isn't available any more.", "not_found": "This link isn't available any more.",
@@ -1287,6 +1854,8 @@ def contract_code(out: Outcome) -> Optional[str]:
 
 
 def plain_message(out: Outcome) -> str:
+    if out.code in _BLOCKS and out.family == "youtube" and "cookies_invalid" in out.warnings:
+        return PLAIN["login_expired"]  # name the real cause: the login, not just "a bot check"
     code = out.code
     if code in _BLOCKS and out.family != "youtube":
         code = "network"
@@ -1351,13 +1920,15 @@ def probe_result(out: Outcome) -> Dict[str, Any]:
 
 def pause_info(runner: "Runner", now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """The `pause` object for /probe and /status, or None.  The app models one cool-down: YouTube's."""
+    runner._notice_login_change("youtube")  # a login installed since the pause began ends it (and its wording)
     snap = runner.breaker.snapshot().get("youtube")
     if not snap or not snap["open"]:
         return None
     now = time.time() if now is None else now
     cause = snap.get("last_code") or "bot_check"
-    return {"code": "bot_check", "source": "youtube",
-            "message": PLAIN.get(cause if cause in PLAIN else "bot_check"),
+    message = PLAIN["login_expired"] if (runner._cookie_health.get("state") == "expired" or snap.get("expired")) \
+        else PLAIN.get(cause if cause in PLAIN else "bot_check")
+    return {"code": "bot_check", "source": "youtube", "message": message,
             "since": int(snap.get("opened_at") or snap.get("last_at") or now),
             "next_try_at": int(now + snap["retry_after"])}
 

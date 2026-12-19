@@ -87,7 +87,7 @@ Both are stored only in that phone's `localStorage`. **No secrets live in this r
 | `icon.svg`, `apple-touch-icon.png` | App icon (iOS needs the PNG) |
 | `.github/workflows/pages.yml` | Deploys the six runtime files to Pages on every push to `main` |
 | `test/` | Mock webhook, contract validator and browser tests — see `test/README.md` |
-| `device/` | Runs **on the downloading machine**, not in the PWA: a hardened yt-dlp access layer (circuit breaker, request budget, plain-language errors) and `tg_doctor.py`, a one-command diagnosis. See `device/README.md` |
+| `device/` | Runs **on the downloading machine**, not in the PWA: a hardened yt-dlp access layer (circuit breaker, request budget, plain-language errors) `tg_doctor.py` (a one-command diagnosis) and `tg_login.py` (signs the Mac in to YouTube). See `device/README.md` |
 
 ## Development
 

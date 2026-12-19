@@ -12,7 +12,8 @@ Run it on the machine that does the downloading:
 Almost every failure in this project has been "works by hand, fails from the service", so run it
 both ways and compare.  It uses the same code path as the webhook (tg_ytdlp.Runner), never
 prints tokens or cookie values, and respects the circuit breaker: if YouTube is paused it says
-so instead of sending another request.
+so instead of sending ANY yt-dlp request to YouTube (a search included; the plain DNS/TLS reachability checks
+still connect to the host).
 
 Exit code: 0 everything works, 1 something is degraded/blocked/broken, 2 usage error.
 """
@@ -25,6 +26,7 @@ import os
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import socket
 import ssl
@@ -64,8 +66,12 @@ class Report(object):
         self.verdicts[source] = {"status": status, "detail": detail}
 
 
-def redact(value: str) -> str:
-    return re.sub(r"//[^/@\s]*@", "//***@", value)
+redact = tg.redact  # masks `scheme://user:pass@host` and scheme-less `user:pass@host:port`
+
+# TG_* settings whose VALUE is safe to print.  Anything else TG_* is shown by name only: this repo's own webhook
+# token is TG_TOKEN, and the report is something people paste into chats.
+SHOWABLE_TG = ("TG_YTDLP", "TG_FFMPEG", "TG_JS_RUNTIME", "TG_REMOTE_COMPONENTS", "TG_PROXY", "TG_FORCE_IPV4",
+               "TG_PREVIEW_SOURCES", "TG_STATE_DIR", "TG_BROWSER")
 
 
 def find_plist(explicit: Optional[str]) -> Optional[str]:
@@ -76,18 +82,31 @@ def find_plist(explicit: Optional[str]) -> Optional[str]:
     return hits[0] if hits else None
 
 
-def load_plist(path: Optional[str]) -> Dict[str, Any]:
+class PlistError(Exception):
+    """A LaunchAgent plist that exists but can't be used; the message says which file and why."""
+
+
+def load_plist(path: Optional[str], strict: bool = False) -> Dict[str, Any]:
+    """The plist as a dict.  A plist that can't be read is {} - or, with `strict`, a PlistError that names it."""
     if not path:
         return {}
     try:
         with open(path, "rb") as fh:
-            return plistlib.load(fh)
-    except (OSError, plistlib.InvalidFileException, ValueError):
+            data = plistlib.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError("the top level is not a dictionary")
+        return data
+    except Exception as exc:  # OSError, InvalidFileException, ExpatError (broken XML), ValueError ...
+        if strict:
+            raise PlistError("cannot read the LaunchAgent plist %s: %s" % (path, exc))
         return {}
 
 
 def service_env_from(data: Dict[str, Any]) -> Dict[str, str]:
-    return {str(k): str(v) for k, v in (data.get("EnvironmentVariables") or {}).items()}
+    env = data.get("EnvironmentVariables") or {}
+    if not isinstance(env, dict):
+        raise PlistError("EnvironmentVariables in the LaunchAgent plist is not a dictionary")
+    return {str(k): str(v) for k, v in env.items()}
 
 
 def install_method(ytdlp: str, variant: Optional[str]) -> Dict[str, Any]:
@@ -137,16 +156,31 @@ def check_environment(rep: Report, as_service: bool, service_env: Optional[Dict[
         platform.platform(), platform.python_version(), os.environ.get("USER") or os.environ.get("LOGNAME", "?")))
     if as_service:
         rep.add("environment", "service environment", "info" if service_env is not None else "warn",
-                "using EnvironmentVariables from the LaunchAgent plist" if service_env is not None
-                else "no *downie-webhook*.plist found (pass --plist) - using launchd's default PATH only")
+                "using EnvironmentVariables from the LaunchAgent plist %s" % rep.facts.get("plist")
+                if service_env is not None
+                else "no *downie-webhook*.plist found (pass --plist FILE) - using launchd's default PATH only")
     tg_vars = sorted(k for k in os.environ if k.startswith("TG_"))
     rep.add("environment", "TG_* settings", "info",
-            ", ".join("%s=%s" % (k, "<set>" if k == "TG_COOKIES" else redact(os.environ[k])) for k in tg_vars)
+            ", ".join("%s=%s" % (k, redact(os.environ[k]) if k in SHOWABLE_TG else "<set>") for k in tg_vars)
             or "none set (defaults)")
     if not as_service:
         rep.add("environment", "service reads its own env", "info",
                 "the webhook gets TG_* only from the LaunchAgent plist - set them there, not in your shell "
                 "(or run with --as-service to see exactly what it sees)")
+
+
+def check_state_dir(rep: Report, runner: tg.Runner) -> None:
+    """The directory holding the saved login and the pause state must be writable, or both silently stop working."""
+    want = tg.default_state_dir()
+    if runner.state_persistent:
+        rep.add("environment", "state directory", "ok", runner.state_dir)
+        return
+    rep.add("environment", "state directory", "fail",
+            "%s is not writable, so this process fell back to a temporary directory: the saved YouTube login is NOT "
+            "found and pauses are forgotten on restart (a root-owned directory left by an earlier `sudo` run is the "
+            "usual cause)" % want)
+    rep.fix(1, "Fix the state directory's ownership", [], "nothing that lives there is being used",
+            steps=["ls -ld \"%s\"   (it must belong to the user the webhook runs as)" % want])
 
 
 def check_tools(rep: Report, runner: tg.Runner) -> Dict[str, Any]:
@@ -305,21 +339,50 @@ def _tls_fix(rep: Report) -> None:
                    "or remove it, then re-run this"])
 
 
-def _youtube_blocked(rep: Report, out: tg.Outcome, stage: str) -> None:
-    rep.verdict("youtube", "BLOCKED", "%s during %s - YouTube is refusing this machine's IP" % (out.code, stage))
+def _login_cmd(rep: Report) -> str:
+    """The sign-in command, naming the plist the person pointed us at (so it reads the same settings we did)."""
+    return "python3 device/tg_login.py" + (" --plist %s" % shlex.quote(rep.facts["plist_arg"])
+                                           if rep.facts.get("plist_arg") else "")
+
+
+def _youtube_blocked(rep: Report, out: tg.Outcome, stage: str, runner: tg.Runner) -> None:
+    st = runner.cookies_status()
+    logged_in = bool(st.get("exists") and st.get("validation", {}).get("authenticated"))
+    expired = "cookies_invalid" in out.warnings or st.get("health", {}).get("state") == "expired"
     env_ok = not any(w in out.warnings for w in ("no_js_runtime", "ejs_missing", "js_challenge_failed"))
-    rep.fix(2 if env_ok else 3, "Clear the block", [],
-            "this is IP reputation, so it is not fixable in code - the runner only stops it getting worse",
+    if expired:
+        rep.verdict("youtube", "BLOCKED", "%s during %s - YouTube seems to have rejected the saved login (expired or "
+                    "rotated)" % (out.code, stage))
+        rep.fix(1, "Sign in to YouTube again", [_login_cmd(rep)],
+                "YouTube stopped honouring the saved login (it rotates or revokes sessions after a while, or when one "
+                "is reused somewhere else). tg_login.py tries a new login before it replaces this one, and keeps "
+                "the old file as .prev")
+        return
+    if logged_in:
+        rep.verdict("youtube", "BLOCKED", "%s during %s - logged in, but YouTube still refuses this machine's IP" %
+                    (out.code, stage))
+    else:
+        rep.verdict("youtube", "BLOCKED", "%s during %s - YouTube is refusing this machine's IP" % (out.code, stage))
+        rep.fix(1 if env_ok else 3, "Sign in to YouTube", [_login_cmd(rep)],
+                "a signed-in session is the supported way past the bot check: the error itself says to use cookies. "
+                "It opens a throwaway browser profile on this machine, you sign in, it saves only youtube.com cookies",
+                steps=["it needs a screen: sit at this machine or use Screen Sharing (an SSH session alone has none)",
+                       "yt-dlp's wiki warns that using an account risks it being flagged or banned; TravelGrabber keeps "
+                       "request volume low, but the risk is yours to accept",
+                       "no Chrome-family browser here? export a cookies.txt with an extension on any computer and run "
+                       "`%s --import that-file.txt`" % _login_cmd(rep)])
+    _clear_block_fix(rep, 2 if (logged_in and env_ok) else 4)
+
+
+def _clear_block_fix(rep: Report, priority: int) -> None:
+    rep.fix(priority, "Clear the block", [],
+            "if the login is valid and YouTube still refuses, this is the machine's IP reputation, which no login can fix",
             steps=["On THIS machine open https://www.youtube.com in a browser and solve any CAPTCHA "
                    "(yt-dlp FAQ: a 429 is usually a soft block that this clears)",
+                   "Check this machine isn't behind a VPN, Tailscale exit node or Cloudflare WARP "
+                   "(`tg_doctor.py --ip` shows the IP YouTube sees)",
                    "Leave it ~10 minutes: repeated attempts make it worse, which is why the breaker pauses",
-                   "python3 device/tg_doctor.py --reset-breaker   then re-run"])
-    rep.fix(4, "Last resort: cookies from a THROWAWAY Google account", ["chmod 600 /path/to/cookies.txt"],
-            "per the yt-dlp wiki cookies are only needed for account-gated content and risk a ban on the account; "
-            "do NOT export with --cookies-from-browser (it exports the wrong session)",
-            steps=["In a private window log in, open https://www.youtube.com/robots.txt in the SAME tab, export "
-                   "youtube.com cookies with a cookies.txt extension, then close the window",
-                   "set TG_COOKIES=/absolute/path/cookies.txt in the LaunchAgent plist, then run --check-cookies"])
+                   "python3 device/tg_doctor.py --reset-breaker   (takes effect at once, no restart) then re-run"])
 
 
 def check_sources(rep: Report, runner: tg.Runner, do_youtube: bool) -> None:
@@ -360,31 +423,47 @@ def check_sources(rep: Report, runner: tg.Runner, do_youtube: bool) -> None:
         if sc.code == "tls_error":
             _tls_fix(rep)
     # --- YouTube, in stages so the report says WHERE it fails: search, metadata, then the media fetch
-    ys = runner.search("youtube", "radiohead creep", 3)
-    rep.add("youtube", "stage 1: flat search", "ok" if ys.ok else "fail",
-            ("%d results" % len(ys.data)) if ys.ok else describe(ys))
     if not do_youtube:
         rep.verdict("youtube", "SKIPPED", "--no-youtube")
         return
-    snap = runner.breaker.snapshot().get("youtube", {})
-    if snap.get("open"):
-        rep.add("youtube", "circuit breaker", "warn", "PAUSED for another %d s after repeated blocks (%s)" % (
-            snap["retry_after"], snap.get("last_code")))
-        rep.verdict("youtube", "BLOCKED", "paused (%s); not sending another request" % snap.get("last_code"))
+    snaps = runner.breaker.snapshot()
+    snap = snaps.get("youtube", {})
+    if snap.get("open") or snaps.get("youtube:search", {}).get("open"):
+        left = max(snap.get("retry_after", 0), snaps.get("youtube:search", {}).get("retry_after", 0))
+        code = snap.get("last_code") or snaps.get("youtube:search", {}).get("last_code")
+        rep.add("youtube", "circuit breaker", "warn", "PAUSED for another %d s after repeated blocks (%s)" % (left, code))
+        rep.verdict("youtube", "BLOCKED", "paused (%s); sent no YouTube request" % code)
+        logged_in = runner.cookies_status().get("validation", {}).get("authenticated")
+        if not logged_in:
+            rep.fix(1, "Sign in to YouTube", [_login_cmd(rep)],
+                    "a signed-in session is the supported way past a bot check; signing in also ends this pause",
+                    steps=["it needs a screen: sit at this machine or use Screen Sharing (an SSH session alone has none)"])
+        else:
+            rep.fix(3, "Sign in to YouTube again (only if the app said the login looks expired, or the login is old)",
+                    [_login_cmd(rep)],
+                    "a saved login can look fine here and still be dead: the doctor can't tell without sending a request, "
+                    "which it won't while paused",
+                    steps=["to find out first, after the cool-down: %s --check --verify   (one or two yt-dlp runs)" %
+                           _login_cmd(rep)])
         rep.fix(2, "YouTube is paused to avoid deepening a block", ["python3 device/tg_doctor.py --reset-breaker"],
-                "only after you have cleared the cause", steps=["see 'Clear the block' if it is listed below"])
+                "only after you have cleared the cause (a new login does this by itself)",
+                steps=["the reset takes effect at once - a running webhook notices it, no restart needed"])
+        _clear_block_fix(rep, 2 if logged_in else 4)
         return
+    ys = runner.search("youtube", "radiohead creep", 3)
+    rep.add("youtube", "stage 1: flat search", "ok" if ys.ok else "fail",
+            ("%d results" % len(ys.data)) if ys.ok else describe(ys))
     ext = runner.extract(CANARY_YT, priority="interactive")
     if not ext.ok:
         rep.add("youtube", "stage 2: metadata", "fail", describe(ext) +
                 (" | also: %s" % ", ".join(ext.warnings) if ext.warnings else ""))
         if ext.code in ("bot_check", "rate_limited", "circuit_open"):
-            _youtube_blocked(rep, ext, "metadata extraction")
+            _youtube_blocked(rep, ext, "metadata extraction", runner)
         else:
             rep.verdict("youtube", "BROKEN", describe(ext))
             rep.fix(1, "YouTube extraction failed (%s)" % ext.code, [], ext.hint)
         for w in ext.warnings:
-            if w in tg.HINTS:
+            if w in tg.HINTS and w not in ("cookies_invalid", "cookies_file_invalid"):  # (those have a dedicated fix)
                 rep.fix(1, {"no_js_runtime": "Install a JavaScript runtime for YouTube",
                             "ejs_missing": "Install yt-dlp's optional components"}.get(w, "YouTube: " + w), [], tg.HINTS[w])
         return
@@ -398,12 +477,19 @@ def check_sources(rep: Report, runner: tg.Runner, do_youtube: bool) -> None:
         if dl.ok:
             size = os.path.getsize(dl.data["files"][0]) // 1024
             rep.add("youtube", "stage 3: media download", "ok", "%d KB downloaded and deleted" % size)
-            rep.verdict("youtube", "DEGRADED" if ext.warnings else "OK",
-                        ("works, but formats may be missing: " + ", ".join(ext.warnings)) if ext.warnings
-                        else "search, metadata and real downloads all work")
+            if "cookies_invalid" in ext.warnings + dl.warnings:
+                rep.verdict("youtube", "DEGRADED", "works, but only as a guest: the saved YouTube login was rejected")
+                rep.fix(2, "Sign in to YouTube again", [_login_cmd(rep)],
+                        "the saved login seems to have expired or been rotated; downloads are running logged out, which "
+                        "gets bot-checked sooner")
+            else:
+                rep.verdict("youtube", "DEGRADED" if ext.warnings else "OK",
+                            ("works, but formats may be missing: " + ", ".join(ext.warnings)) if ext.warnings
+                            else "search, metadata and real downloads all work" +
+                            (" (logged in)" if runner.cookies_status().get("validation", {}).get("authenticated") else ""))
         elif dl.code in ("bot_check", "rate_limited", "circuit_open"):
             rep.add("youtube", "stage 3: media download", "fail", describe(dl))
-            _youtube_blocked(rep, dl, "download")
+            _youtube_blocked(rep, dl, "download", runner)
         else:
             rep.add("youtube", "stage 3: media download", "fail", describe(dl))
             if dl.code in ("media_forbidden", "forbidden"):
@@ -422,19 +508,37 @@ def check_sources(rep: Report, runner: tg.Runner, do_youtube: bool) -> None:
 
 def check_cookies(rep: Report, runner: tg.Runner) -> None:
     st = runner.cookies_status()
-    if not st.get("configured"):
-        rep.add("cookies", "TG_COOKIES", "info", "not configured (correct unless you need account-gated content)")
-        return
     if not st.get("exists"):
-        rep.add("cookies", "file", "fail", "%s does not exist" % st["path"])
+        if st.get("configured"):
+            rep.add("youtube login", "TG_COOKIES", "fail", "%s does not exist" % st["path"])
+            rep.fix(1, "Create the YouTube login", ["%s --out %s" % (_login_cmd(rep), shlex.quote(st["path"]))],
+                    "TG_COOKIES points at a file that isn't there")
+        else:
+            rep.add("youtube login", "signed in", "info",
+                    "no (running as a guest). If YouTube bot-checks this machine: %s" % _login_cmd(rep))
         return
     v = st["validation"]
-    rep.add("cookies", "file", "ok" if v["ok"] else "fail",
-            "%s: %d cookies, %d youtube/google (%d expired), exported %d days ago%s" % (
-                st["path"], v["total"], v["youtube_cookies"], v["expired"], v.get("age_days", 0),
-                "; PROBLEMS: " + "; ".join(v["problems"]) if v["problems"] else ""))
+    where = st["path"] + (" (found automatically)" if st.get("auto_detected") else " (TG_COOKIES)")
+    if v["authenticated"]:
+        left = v.get("login_days_left")
+        detail = "%s: logged in per yt-dlp's rule%s" % (where, "; expires in ~%d days" % left if left is not None else "")
+        if not v["ok"]:
+            detail += " - BUT yt-dlp would reject the file: " + "; ".join(v["problems"])
+            rep.fix(1, "Re-create the YouTube login file", [_login_cmd(rep) + (" --out %s" % shlex.quote(st["path"]) if st["configured"] else "")],
+                    "the file has structural problems yt-dlp refuses")
+        rep.add("youtube login", "signed in", "ok" if v["ok"] else "fail", detail)
+    else:
+        rep.add("youtube login", "signed in", "fail", "%s: NOT a login - %s" % (where, "; ".join(v["problems"]) or "?"))
+        rep.fix(1, "Sign in to YouTube", [_login_cmd(rep) + (" --out %s" % shlex.quote(st["path"]) if st["configured"] else "")],
+                "the saved file isn't a logged-in session")
     for w in v["warnings"]:
-        rep.add("cookies", "warning", "warn", w)
+        rep.add("youtube login", "note", "warn", w)
+
+
+def _needs_restart(fix: Dict[str, Any]) -> bool:
+    """Does this fix change the service's environment or install something (so the webhook must be restarted)?"""
+    text = " ".join([fix["title"], fix["why"]] + fix["commands"] + fix["steps"]).lower()
+    return any(w in text for w in ("plist", "install", "brew ", "pip ", "pipx", "yt-dlp -u", "upgrade"))
 
 
 def render(rep: Report) -> str:
@@ -446,7 +550,8 @@ def render(rep: Report) -> str:
             section = c["section"]
             lines += ["", "== %s ==" % section.upper()]
         lines.append("[%s] %-26s %s" % (tag.get(c["status"], c["status"]), c["name"], c["detail"]))
-    lines += ["", "== VERDICT =="]
+    if rep.verdicts:
+        lines += ["", "== VERDICT =="]
     for src in ("youtube", "bandcamp", "soundcloud"):
         v = rep.verdicts.get(src)
         if v:
@@ -461,9 +566,10 @@ def render(rep: Report) -> str:
                 lines.append("     - %s" % c.lstrip("# ") if c.startswith("#") else "     $ %s" % c)
             for st in f["steps"]:
                 lines.append("     - %s" % st)
-        label = rep.facts.get("label") or "<your-launchagent-label>"
-        lines += ["", "After changing the service's environment or installing anything, restart the webhook:",
-                  "     $ launchctl kickstart -k gui/$(id -u)/%s" % label]
+        if any(_needs_restart(f) for f in rep.fixes):
+            label = rep.facts.get("label") or "<your-launchagent-label>"
+            lines += ["", "After changing the service's environment or installing anything, restart the webhook:",
+                      "     $ launchctl kickstart -k gui/$(id -u)/%s" % label]
     return "\n".join(lines).lstrip("\n")
 
 
@@ -475,13 +581,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--ip", action="store_true", help="look up the public IP (sends a request to api.ipify.org)")
     ap.add_argument("--no-youtube", action="store_true", help="skip the YouTube extraction canary")
     ap.add_argument("--reset-breaker", action="store_true", help="clear a circuit-breaker pause and exit")
-    ap.add_argument("--check-cookies", action="store_true", help="only validate TG_COOKIES")
+    ap.add_argument("--check-cookies", action="store_true", help="only report on the saved YouTube login")
     ap.add_argument("--state-dir", help="state directory (default: same as the service)")
     args = ap.parse_args(argv)
 
     plist_path = find_plist(args.plist)
-    plist_data = load_plist(plist_path)
-    service_env = service_env_from(plist_data) if plist_path else None
+    if args.plist and not plist_path:
+        print("--plist %s does not exist" % args.plist, file=sys.stderr)
+        return 2
+    plist_error = None
+    try:
+        plist_data = load_plist(plist_path, strict=True)
+        service_env = service_env_from(plist_data) if plist_path else None
+    except PlistError as exc:
+        plist_error, plist_data, service_env = str(exc), {}, None
+    if plist_error and args.as_service:
+        print("%s\nFix it (or pass another --plist), then re-run: running --as-service on a guess would tell you "
+              "about an environment the service does not have." % plist_error, file=sys.stderr)
+        return 2
     if args.as_service:
         base = {"HOME": os.path.expanduser("~"), "USER": os.environ.get("USER", ""),
                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
@@ -493,27 +610,43 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     runner = tg.Runner()
     if args.reset_breaker:
-        try:
-            os.remove(os.path.join(runner.state_dir, "breaker.json"))
-        except OSError:
-            pass
-        print("breaker state cleared (%s). A running webhook keeps its in-memory copy until restarted:\n"
-              "  launchctl kickstart -k gui/$(id -u)/%s" % (runner.state_dir, plist_data.get("Label") or "<your-launchagent-label>"))
+        want = tg.default_state_dir()
+        if not runner.state_persistent:
+            shutil.rmtree(runner.state_dir, ignore_errors=True)  # the throwaway directory the Runner just made
+            print("cannot reset: %s is not writable by you, so there is no saved pause to clear there (a running "
+                  "webhook using that directory is running as a guest too). Check `ls -ld %s`." % (want, shlex.quote(want)),
+                  file=sys.stderr)
+            return 1
+        if not runner.breaker.reset():
+            print("could not write breaker.json in %s (disk full? read-only?): the pause is still in effect" %
+                  runner.state_dir, file=sys.stderr)
+            return 1
+        print("YouTube/Bandcamp/SoundCloud pauses cleared in %s%s.\n"
+              "A running webhook notices this by itself - no restart needed." % (
+                  runner.state_dir, "" if args.as_service else " (this shell's state dir; add --as-service to use the "
+                  "LaunchAgent's)"))
         return 0
 
     rep = Report()
     rep.facts["label"] = plist_data.get("Label")
+    rep.facts["plist"] = plist_path
+    rep.facts["plist_arg"] = args.plist
+    if plist_error:
+        rep.add("environment", "LaunchAgent plist", "fail", plist_error)
+        rep.fix(1, "Repair the LaunchAgent plist", [], "the doctor (and tg_login.py) can't tell what the service's "
+                "environment is until it parses", steps=["plutil -lint <the plist>   (macOS) shows the error"])
     if args.check_cookies:
         check_cookies(rep, runner)
         print(json.dumps(rep.checks, indent=2) if args.json else render(rep))
         return 0 if all(c["status"] != "fail" for c in rep.checks) else 1
 
     check_environment(rep, args.as_service, service_env)
+    check_state_dir(rep, runner)
     caps = check_tools(rep, runner)
     check_network(rep, runner, caps, args.ip)
     if runner.tools.ytdlp:
+        check_cookies(rep, runner)  # before the YouTube stages, so the report reads login -> result
         check_sources(rep, runner, not args.no_youtube)
-        check_cookies(rep, runner)
     bad = [v for v in rep.verdicts.values() if v["status"] not in ("OK", "SKIPPED")] or \
           [c for c in rep.checks if c["status"] == "fail"]
     if args.json:

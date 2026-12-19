@@ -8,20 +8,48 @@ Fixture provenance matters for error text, so each fixture says which it is:
   CAPTURED - stderr copied from a real yt-dlp 2026.12.12 run
   DERIVED  - text taken from yt-dlp's source (we could not provoke it for real)
 """
+import errno
+import io
 import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import warnings
+from contextlib import redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tg_ytdlp as tg  # noqa: E402
 
 LIVE = os.environ.get("TG_LIVE") == "1"
+DEVICE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+_PATCHES = []
+_HOME = ""
+
+
+def setUpModule():
+    """Hermetic: no TG_* setting from the shell, and a private HOME so no real LaunchAgent plist can be found."""
+    global _HOME
+    _HOME = tempfile.mkdtemp(prefix="tgy-")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TG_")}
+    env["HOME"] = _HOME
+    _PATCHES.append(mock.patch.dict(os.environ, env, clear=True))
+    for p in _PATCHES:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_PATCHES):
+        p.stop()
+    shutil.rmtree(_HOME, ignore_errors=True)
+
 
 # --------------------------------------------------------------------------- fixtures
 
@@ -51,6 +79,12 @@ CAPTURED_PROXY = (
     "connection failed: 502 Bad Gateway')) (caused by ProxyError(\"('Unable to connect to proxy', "
     "OSError('Tunnel connection failed: 502 Bad Gateway'))\"))\n")
 CAPTURED_MEDIA_403 = "ERROR: unable to download video data: HTTP Error 403: Forbidden\n"  # YouTube, every client/format
+CAPTURED_STALE_LOGIN = (  # YouTube clearing a logged-in session mid-run: the warning repeats, then the bot check
+    "WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely been rotated in "
+    "the browser as a security measure. For tips on how to effectively export YouTube cookies, refer to  "
+    "https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies .\n"
+    "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you\u2019re not a bot. This helps protect our community. Use "
+    "--cookies-from-browser or --cookies for the authentication.\n")
 CAPTURED_NO_EXTRACTOR = "ERROR: No suitable extractor found for URL https://example.com/x\n"
 CAPTURED_TLS = (  # prefix captured with proxies bypassed; the tail is the standard OpenSSL text
     "ERROR: [Bandcamp] sisters-boards-of-canada-remix: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] "
@@ -207,6 +241,12 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(tg.classify(CAPTURED_TLS).code, "tls_error")
         self.assertEqual(tg.classify(CAPTURED_404).code, "not_found")
 
+    def test_a_rotated_login_is_named_alongside_the_bot_check(self):
+        info = tg.classify(CAPTURED_STALE_LOGIN)
+        self.assertEqual(info.code, "bot_check")  # the failure is still the bot check...
+        self.assertIn("cookies_invalid", info.contributing)  # ...but the reason is the dead login
+        self.assertIn("tg_login.py", info.hint)
+
     def test_contributing_without_changing_primary(self):
         info = tg.classify(DERIVED["ejs_missing"] + DERIVED["solver_failed"] + CAPTURED_BOT_CHECK)
         self.assertEqual(info.code, "bot_check")
@@ -229,6 +269,53 @@ class ClassifyTests(unittest.TestCase):
     def test_successful_run_warnings(self):
         self.assertEqual(tg.contributing_warnings(DERIVED["solver_failed"]), ["js_challenge_failed"])
         self.assertEqual(tg.contributing_warnings(""), [])
+
+
+ECHO_REJECT = ("ERROR: invalid Netscape format cookies file '/state/cookies-run-1-x/cookies.txt': "
+               "'youtube.com\tTRUE\t/\tTRUE\t4102444800\tSAPISID\tLEAK-VALUE-123'\n")
+ECHO_SKIP = ("WARNING: skipping cookie file entry due to invalid length/expires: "
+             "'.youtube.com\tTRUE\t/\tTRUE\tabc\tSAPISID\tLEAK-VALUE-123'\n")
+ECHO_HEADER = "ERROR: '/state/c.txt' does not look like a Netscape format cookies file\n"
+
+
+class ScrubTests(unittest.TestCase):
+    """yt-dlp prints whole cookie rows - values included - when it rejects a cookies file."""
+
+    def test_a_rejected_file_becomes_its_own_code_and_leaks_nothing(self):
+        for text in (ECHO_REJECT, ECHO_HEADER, ECHO_SKIP + ECHO_REJECT):
+            info = tg.classify(text)
+            self.assertEqual(info.code, "cookies_file_invalid", text)
+            self.assertNotIn("LEAK", info.message)
+            self.assertNotIn("LEAK", tg.scrub(text))
+            self.assertFalse(info.retryable or info.blocks)
+            self.assertIn("tg_login.py", tg.HINTS["cookies_file_invalid"])
+        self.assertEqual(tg.error_counts(ECHO_REJECT), {"cookies_file_invalid": 1})
+
+    def test_a_skipped_row_warning_does_not_hide_the_real_error(self):
+        info = tg.classify(ECHO_SKIP + CAPTURED_BOT_CHECK)
+        self.assertEqual(info.code, "bot_check")
+        self.assertNotIn("LEAK", info.message + " ".join(info.contributing))
+        self.assertEqual(tg.contributing_warnings(ECHO_SKIP), [])
+
+    def test_ordinary_output_passes_through_untouched(self):
+        text = CAPTURED_BOT_CHECK.replace("\x1b", "")
+        self.assertEqual(tg.scrub(text).strip(), text.strip())
+        self.assertEqual(tg.scrub(None), "")
+        self.assertEqual(tg.scrub("\x1b[0;31mERROR:\x1b[0m boom").strip(), "ERROR: boom")  # colour codes go
+
+    def test_redact_masks_credentials_with_or_without_a_scheme(self):
+        for given, want in (("http://user:hunter2@proxy:8080", "http://***@proxy:8080"),
+                            ("socks5://u:p@h:1080", "socks5://***@h:1080"),
+                            ("user:hunter2@proxy.example:3128", "***@proxy.example:3128"),
+                            ("http://proxy:8080", "http://proxy:8080"), ("direct", "direct"), ("inherit", "inherit"),
+                            ("https://example.com/a:b@c", "https://example.com/a:b@c"),
+                            ("someone@example.com", "someone@example.com")):
+            self.assertEqual(tg.redact(given), want, given)
+        self.assertNotIn("hunter2", tg.redact("a=http://u:hunter2@x/ b=u2:hunter2@y:1"))
+        for given, want in (("http://user:p@ss@proxy.example:3128", "http://***@proxy.example:3128"),
+                            ("user:pa@ss@host:80", "***@host:80"),
+                            ("http://h:80/x?mail=a@b.c", "http://h:80/x?mail=a@b.c")):
+            self.assertEqual(tg.redact(given), want, given)
 
 
 class HeaderTests(unittest.TestCase):
@@ -360,6 +447,97 @@ class BreakerTests(unittest.TestCase):
         self.assertFalse(b.allow("yt")[0])  # still works in memory
 
 
+class BreakerReloadTests(unittest.TestCase):
+    """tg_doctor --reset-breaker and tg_login clear a pause in the FILE; a running service must notice."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "breaker.json")
+        self.clock = Clock()
+
+    def tripped(self, key="youtube"):
+        b = tg.Breaker(path=self.path, clock=self.clock)
+        b.record(key, ok=False, blocking=True, code="bot_check")
+        b.record(key, ok=False, blocking=True, code="bot_check")
+        self.assertFalse(b.allow(key)[0])
+        return b
+
+    def test_a_reset_made_by_another_process_is_picked_up_without_a_restart(self):
+        running = self.tripped()
+        tg.Breaker(path=self.path, clock=self.clock).reset("youtube")  # what tg_login / --reset-breaker do
+        self.assertTrue(running.allow("youtube")[0])
+        running.record("youtube", ok=False, blocking=True, code="bot_check")  # one fresh block...
+        self.assertTrue(running.allow("youtube")[0])  # ...is not two: its stale copy was not written back over the reset
+        self.assertEqual(tg.Breaker(path=self.path).snapshot()["youtube"]["fails"], 1)
+
+    def test_deleting_the_file_clears_every_pause(self):
+        running = self.tripped()
+        os.remove(self.path)
+        self.assertTrue(running.allow("youtube")[0])
+        self.assertEqual(running.snapshot(), {"youtube": running.snapshot()["youtube"]})  # (a fresh, closed entry)
+        self.assertFalse(running.snapshot()["youtube"]["open"])
+
+    def test_its_own_writes_are_not_mistaken_for_someone_elses(self):
+        b = self.tripped()
+        with mock.patch.object(b, "_load", wraps=b._load) as load:
+            b.snapshot()
+            b.allow("youtube")
+            b.record("bandcamp", ok=True)
+            b.snapshot()
+        self.assertEqual(load.call_count, 0)
+
+    def test_a_half_open_trial_survives_someone_elses_write(self):
+        running = self.tripped()
+        self.clock.advance(601)  # the pause is over: exactly ONE trial may go out
+        self.assertTrue(running.allow("youtube")[0])
+        self.assertFalse(running.allow("youtube")[0])
+        tg.Breaker(path=self.path, clock=self.clock).record("soundcloud", ok=True)  # an unrelated write by another process
+        self.assertFalse(running.allow("youtube")[0])  # still one trial at a time
+        running.record("youtube", ok=False, blocking=True, code="bot_check")  # and when it is blocked...
+        self.assertFalse(running.allow("youtube")[0])  # ...the circuit re-opens at once (it did not forget the trial)
+        self.assertEqual(running.snapshot()["youtube"]["trips"], 2)
+
+    def test_a_trial_the_other_process_closed_is_forgotten(self):
+        running = self.tripped()
+        self.clock.advance(601)
+        self.assertTrue(running.allow("youtube")[0])
+        tg.Breaker(path=self.path, clock=self.clock).reset("youtube")  # someone cleared the pause meanwhile
+        self.assertTrue(running.allow("youtube")[0])
+        self.assertTrue(running.allow("youtube")[0])  # no pause, so no trial to guard
+
+    def test_the_reason_for_a_pause_is_remembered_with_it(self):
+        b = self.tripped()
+        self.assertFalse(b.snapshot()["youtube"]["expired"])
+        b.mark_expired("youtube")
+        self.assertTrue(tg.Breaker(path=self.path, clock=self.clock).snapshot()["youtube"]["expired"])  # a restart keeps it
+        b.record("youtube", ok=True)  # a success ends the pause - and its reason
+        self.assertFalse(tg.Breaker(path=self.path, clock=self.clock).snapshot()["youtube"]["expired"])
+        b2 = self.tripped("bandcamp")
+        b2.mark_expired("bandcamp")
+        b2.reset("bandcamp")
+        self.assertNotIn("bandcamp", tg.Breaker(path=self.path).snapshot())  # so does a reset
+
+    def test_saving_says_whether_it_worked_and_leaves_no_temp_file(self):
+        b = tg.Breaker(path=self.path, clock=self.clock)
+        self.assertTrue(b.reset())
+        with mock.patch.object(tg.os, "replace", side_effect=OSError(28, "No space left on device")):
+            self.assertFalse(b.reset())
+        self.assertEqual([f for f in os.listdir(self.tmp) if f.startswith(".breaker-")], [])
+        self.assertTrue(tg.Breaker(clock=self.clock).reset())  # nothing to save: nothing to fail
+
+    def test_reset_with_no_keys_clears_everything_and_other_keys_survive_a_keyed_reset(self):
+        b = self.tripped()
+        b.record("bandcamp", ok=False, blocking=True)
+        b.record("bandcamp", ok=False, blocking=True)
+        b.reset("youtube")
+        snap = tg.Breaker(path=self.path, clock=self.clock).snapshot()
+        self.assertNotIn("youtube", snap)
+        self.assertTrue(snap["bandcamp"]["open"])
+        b.reset()
+        self.assertEqual(tg.Breaker(path=self.path).snapshot(), {})
+
+
 class PacerTests(unittest.TestCase):
     def test_spaces_launches_by_reserving_start_times(self):
         sleeps = []
@@ -445,6 +623,33 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(cache.stats()["size"], 1)
 
 
+def row(domain, name, val="v", exp=4102444800, path="/", http_only=False):
+    """A well-formed cookies.txt row: 'include subdomains' agrees with the leading dot, as a real jar writes it."""
+    return "\t".join([("#HttpOnly_" if http_only else "") + domain, "TRUE" if domain.startswith(".") else "FALSE",
+                      path, "TRUE", str(exp), name, val]) + "\n"
+
+
+# (what it is, cookie rows, does yt-dlp call this a logged-in YouTube session?)
+AUTH_CASES = [
+    ("the normal case", row(".youtube.com", "LOGIN_INFO", http_only=True) + row(".youtube.com", "SAPISID"), True),
+    ("1PAPISID is enough", row(".youtube.com", "LOGIN_INFO") + row(".youtube.com", "__Secure-1PAPISID"), True),
+    ("3PAPISID is enough", row(".youtube.com", "LOGIN_INFO") + row(".youtube.com", "__Secure-3PAPISID"), True),
+    ("host-only www", row("www.youtube.com", "LOGIN_INFO") + row("www.youtube.com", "SAPISID"), True),
+    ("host-only apex", row("youtube.com", "LOGIN_INFO") + row("youtube.com", "SAPISID"), True),
+    ("session cookies (expiry 0)", row(".youtube.com", "LOGIN_INFO", exp=0) + row(".youtube.com", "SAPISID", exp=0), True),
+    ("only LOGIN_INFO", row(".youtube.com", "LOGIN_INFO"), False),
+    ("only SAPISID", row(".youtube.com", "SAPISID"), False),
+    ("host-only music.youtube.com is not sent to www", row("music.youtube.com", "LOGIN_INFO") + row("music.youtube.com", "SAPISID"), False),
+    ("SAPISID only on accounts.youtube.com", row(".youtube.com", "LOGIN_INFO") + row("accounts.youtube.com", "SAPISID"), False),
+    ("LOGIN_INFO scoped to /watch", row(".youtube.com", "LOGIN_INFO", path="/watch") + row(".youtube.com", "SAPISID"), False),
+    ("SAPISID scoped to /x", row(".youtube.com", "LOGIN_INFO") + row(".youtube.com", "SAPISID", path="/x"), False),
+    ("an empty SAPISID is no sid", row(".youtube.com", "LOGIN_INFO") + row(".youtube.com", "SAPISID", val=""), False),
+    ("an expired SAPISID", row(".youtube.com", "LOGIN_INFO") + row(".youtube.com", "SAPISID", exp=1000), False),
+    ("an expired LOGIN_INFO", row(".youtube.com", "LOGIN_INFO", exp=1000) + row(".youtube.com", "SAPISID"), False),
+    ("google-wide cookies", row(".google.com", "LOGIN_INFO") + row(".google.com", "SAPISID"), False),
+]
+
+
 class CookieTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -461,38 +666,184 @@ class CookieTests(unittest.TestCase):
     def line(domain=".youtube.com", exp=4102444800, name="X", val="SECRETVALUE"):
         return "\t".join([domain, "TRUE", "/", "TRUE", str(exp), name, val]) + "\n"
 
-    def test_good_file(self):
-        r = tg.validate_cookie_file(self.write("# Netscape HTTP Cookie File\n" + self.line() + self.line(".google.com")))
+    @classmethod
+    def login(cls, **kw):  # the two halves yt-dlp requires to call a session "logged in"
+        return (cls.line("#HttpOnly_.youtube.com", name="LOGIN_INFO", **kw) +
+                cls.line(name="__Secure-3PAPISID", **kw))
+
+    HDR = "# Netscape HTTP Cookie File\n"
+
+    def test_a_real_login_is_authenticated_per_ytdlps_own_rule(self):
+        r = tg.validate_cookie_file(self.write(self.HDR + self.login() + self.line(name="PREF")))
         self.assertTrue(r["ok"], r)
-        self.assertEqual(r["youtube_cookies"], 2)
+        self.assertTrue(r["authenticated"])
+        self.assertEqual(r["youtube_cookies"], 3)
         self.assertNotIn("SECRETVALUE", json.dumps(r))  # values are never read into the report
 
-    def test_each_mistake_is_named(self):
-        r = tg.validate_cookie_file(self.write(self.line()))
-        self.assertFalse(r["ok"])
+    def test_each_half_of_the_login_is_needed(self):
+        for body, missing in ((self.line(name="LOGIN_INFO"), "one of SAPISID"),
+                              (self.line(name="SAPISID"), "LOGIN_INFO"),
+                              (self.line(name="PREF") + self.line(name="YSC"), "LOGIN_INFO")):
+            r = tg.validate_cookie_file(self.write(self.HDR + body))
+            self.assertFalse(r["ok"], body)
+            self.assertFalse(r["authenticated"])
+            self.assertIn(missing, " ".join(r["problems"]), body)
+
+    def test_any_member_of_the_sapisid_family_counts(self):
+        for name in ("SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"):
+            r = tg.validate_cookie_file(self.write(self.HDR + self.line(name="LOGIN_INFO") + self.line(name=name)))
+            self.assertTrue(r["authenticated"], name)
+
+    def test_an_expired_half_is_no_login(self):
+        r = tg.validate_cookie_file(self.write(self.HDR + self.line(name="LOGIN_INFO", exp=1000) + self.line(name="SAPISID")))
+        self.assertFalse(r["authenticated"])
+        r = tg.validate_cookie_file(self.write(self.HDR + self.line(name="LOGIN_INFO", exp=0) + self.line(name="SAPISID", exp=0)))
+        self.assertTrue(r["authenticated"])  # session cookies (expiry 0) are valid for the life of the file
+
+    def test_cookies_for_other_domains_never_count_and_are_flagged(self):
+        r = tg.validate_cookie_file(self.write(self.HDR + self.line(".google.com", name="LOGIN_INFO") +
+                                               self.line(".google.com", name="SAPISID")))
+        self.assertFalse(r["authenticated"])  # Google-wide cookies don't log yt-dlp into YouTube
+        r = tg.validate_cookie_file(self.write(self.HDR + self.login() + self.line(".example.com", name="x")))
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["other_sites"], 1)
+        self.assertTrue(any("1 other site" in w for w in r["warnings"]))
+        self.assertNotIn("example.com", json.dumps(r))  # counted, never named: a browsing history does not belong in a report
+
+    def test_each_structural_mistake_is_named(self):
+        r = tg.validate_cookie_file(self.write(self.login()))
         self.assertIn("first line", r["problems"][0])
-        r = tg.validate_cookie_file(self.write("# Netscape HTTP Cookie File\n" + self.line(".example.com")))
-        self.assertIn("no unexpired youtube.com/google.com cookies", r["problems"][0])
-        r = tg.validate_cookie_file(self.write("# Netscape HTTP Cookie File\n" + self.line(exp=1000)))
+        self.assertNotIn("SECRETVALUE", json.dumps(r))  # a header-less file's first row (value and all) is not quoted back
+        r = tg.validate_cookie_file(self.write(self.HDR + self.line(".example.com")))
+        self.assertIn("no unexpired youtube.com cookies", r["problems"][0])
+        r = tg.validate_cookie_file(self.write(self.HDR + self.line(exp=1000)))
         self.assertIn("expired", r["problems"][0])
-        r = tg.validate_cookie_file(self.write("# Netscape HTTP Cookie File\njust text\n"))
+        r = tg.validate_cookie_file(self.write(self.HDR + "just text\n"))
         self.assertIn("no cookie lines", r["problems"][0])
         r = tg.validate_cookie_file(os.path.join(self.tmp, "missing.txt"))
         self.assertIn("cannot read", r["problems"][0])
 
     def test_warnings(self):
-        r = tg.validate_cookie_file(self.write("# HTTP Cookie File\n" + self.line(), mode=0o644))
+        r = tg.validate_cookie_file(self.write("# HTTP Cookie File\n" + self.login(), mode=0o644))
         self.assertTrue(r["ok"])
         self.assertTrue(any("chmod 600" in w for w in r["warnings"]))
-        r = tg.validate_cookie_file(self.write("# HTTP Cookie File\r\n" + self.line().replace("\n", "\r\n")))
+        r = tg.validate_cookie_file(self.write("# HTTP Cookie File\r\n" + self.login().replace("\n", "\r\n")))
         self.assertTrue(any("CRLF" in w for w in r["warnings"]))
-        old = self.write("# HTTP Cookie File\n" + self.line())
-        r = tg.validate_cookie_file(old, now=time.time() + 90 * 86400)
-        self.assertTrue(any("re-export" in w for w in r["warnings"]))
+        soon = time.time() + 5 * 86400
+        r = tg.validate_cookie_file(self.write(self.HDR + self.login(exp=int(soon))))
+        self.assertEqual(r["login_days_left"], 4)
+        self.assertTrue(any("expires in" in w for w in r["warnings"]))
 
     def test_httponly_prefix_is_understood(self):
-        r = tg.validate_cookie_file(self.write("# Netscape HTTP Cookie File\n" + self.line("#HttpOnly_.youtube.com")))
-        self.assertEqual(r["youtube_cookies"], 1)
+        e = tg.parse_netscape(self.HDR + self.line("#HttpOnly_.youtube.com", name="LOGIN_INFO"))
+        self.assertEqual((e[0]["domain"], e[0]["http_only"], e[0]["name"]), (".youtube.com", True, "LOGIN_INFO"))
+
+    def test_cdp_cookies_render_to_a_file_the_parser_and_rule_accept(self):
+        cdp = [{"name": "LOGIN_INFO", "value": "a", "domain": ".youtube.com", "path": "/", "expires": 4102444800.5,
+                "httpOnly": True, "secure": True},
+               {"name": "SAPISID", "value": "b", "domain": ".youtube.com", "path": "/", "expires": 4102444800,
+                "httpOnly": False, "secure": True},
+               {"name": "SESS", "value": "c", "domain": "www.youtube.com", "path": "/x", "expires": -1, "session": True},
+               {"name": "SID", "value": "SECRET-GOOGLE", "domain": ".google.com", "path": "/", "expires": 4102444800},
+               {"name": "bad\tname", "value": "v", "domain": ".youtube.com", "path": "/", "expires": 1}]
+        text = tg.to_netscape(cdp)
+        self.assertNotIn("SECRET-GOOGLE", text)  # least privilege: yt-dlp never reads .google.com
+        self.assertNotIn("bad", text)  # a cookie that can't be represented is dropped, not corrupted
+        rows = {e["name"]: e for e in tg.parse_netscape(text)}
+        self.assertEqual(set(rows), {"LOGIN_INFO", "SAPISID", "SESS"})
+        self.assertTrue(rows["LOGIN_INFO"]["http_only"])
+        self.assertEqual((rows["SESS"]["expires"], rows["SESS"]["include_subdomains"]), (0, False))
+        self.assertTrue(rows["LOGIN_INFO"]["include_subdomains"])
+        self.assertTrue(tg.auth_status(list(rows.values()))["authenticated"])
+        self.assertTrue(tg.validate_cookie_file(self.write(text))["ok"])
+
+
+    # ---- the rule, the loader, and what a report may say
+
+    def test_the_auth_rule_gives_the_expected_verdict_for_every_case(self):
+        for what, rows, want in AUTH_CASES:
+            r = tg.validate_cookie_file(self.write(self.HDR + rows))
+            self.assertEqual(r["authenticated"], want, what)
+
+    def test_the_auth_rule_agrees_with_ytdlps_own_for_every_case(self):
+        try:
+            from yt_dlp import YoutubeDL
+        except Exception:
+            self.skipTest("yt-dlp is not importable here (it needs Python 3.11+): nothing to compare with")
+        extra = [("an empty LOGIN_INFO is still present", row(".youtube.com", "LOGIN_INFO", val="") + row(".youtube.com", "SAPISID"))]
+        for i, (what, rows) in enumerate([(w, r) for w, r, _ in AUTH_CASES] + extra):
+            path = self.write(self.HDR + rows, name="diff%d.txt" % i)
+            with YoutubeDL({"cookiefile": path, "quiet": True, "no_warnings": True}) as ydl:
+                real = bool(ydl.get_info_extractor("Youtube")._has_auth_cookies)
+            ours = tg.auth_status(tg.parse_netscape(self.HDR + rows))["authenticated"]
+            self.assertEqual(ours, real, "%s: we say %s, yt-dlp says %s" % (what, ours, real))
+
+    def test_a_row_yt_dlp_would_reject_is_a_problem_and_is_never_quoted(self):
+        bad = "youtube.com\tTRUE\t/\tTRUE\t4102444800\tSAPISID\tLEAK-VALUE-123\n"  # no dot, yet "include subdomains"
+        r = tg.validate_cookie_file(self.write(self.HDR + self.login() + bad))
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("include subdomains" in pr for pr in r["problems"]), r["problems"])
+        self.assertNotIn("LEAK", json.dumps(r))
+        flip = ".youtube.com\tFALSE\t/\tTRUE\t4102444800\tPREF\tLEAK-VALUE-123\n"  # dot, yet "host only"
+        self.assertFalse(tg.validate_cookie_file(self.write(self.HDR + self.login() + flip))["ok"])
+
+    def test_the_flag_is_compared_exactly_as_ytdlps_loader_does(self):
+        dotted_true = ".youtube.com\tTRUE\t/\tTRUE\t4102444800\tPREF\tv\n"
+        dotted_lower = ".youtube.com\ttrue\t/\tTRUE\t4102444800\tPREF\tv\n"  # the loader: 'true' != 'TRUE' -> host-only
+        bare_lower = "youtube.com\ttrue\t/\tTRUE\t4102444800\tPREF\tv\n"  # ... which is consistent with no leading dot
+        cases = ((dotted_true, True), (dotted_lower, False), (bare_lower, True))
+        for row_text, fine in cases:
+            r = tg.validate_cookie_file(self.write(self.HDR + self.login() + row_text))
+            self.assertEqual(r["ok"], fine, row_text)
+        try:
+            from yt_dlp.cookies import YoutubeDLCookieJar
+        except Exception:
+            return
+        for row_text, fine in cases:  # and the real loader agrees on each of them
+            path = self.write(self.HDR + self.login() + row_text, name="loader.txt")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # (CPython prints "http.cookiejar bug!" when it refuses a row)
+                try:
+                    YoutubeDLCookieJar(path).load(ignore_discard=True, ignore_expires=True)
+                    loaded = True
+                except Exception:
+                    loaded = False
+            self.assertEqual(loaded, fine, row_text)
+
+    def test_lines_end_where_the_loader_says_they_end(self):
+        # a value holding U+2028 / \x0b / \x85 is one line to yt-dlp's loader (only \n, \r and \r\n end a line)
+        odd = ".youtube.com\tTRUE\t/\tTRUE\t4102444800\tPREF\ta\u2028b\x0bc\x85d\n"
+        text = self.HDR + self.login() + odd
+        self.assertTrue(tg._jar_is_whole(text.encode("utf-8")))
+        self.assertEqual({e["name"] for e in tg.parse_netscape(text)}, {"LOGIN_INFO", "__Secure-3PAPISID", "PREF"})
+        r = tg.validate_cookie_file(self.write(text))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["warnings"], [])  # not a "malformed row"
+        self.assertTrue(tg._jar_is_whole((self.HDR + self.login()).replace("\n", "\r\n").encode()))  # CRLF is fine too
+        self.assertFalse(tg._jar_is_whole((self.HDR + self.login()).encode().rstrip(b"\n")))  # a cut-off one is not
+
+    def test_malformed_rows_are_counted_not_quoted(self):
+        text = (self.HDR + self.login() + "short\tline\tLEAK-VALUE-123\n" +
+                ".youtube.com\tTRUE\t/\tTRUE\tnot-a-number\tPREF\tLEAK-VALUE-123\n")
+        r = tg.validate_cookie_file(self.write(text))
+        self.assertTrue(r["ok"])  # skipped rows don't stop yt-dlp, but the person is told
+        self.assertTrue(any("2 malformed row" in w for w in r["warnings"]), r["warnings"])
+        self.assertNotIn("LEAK", json.dumps(r))
+
+    def test_a_raw_dump_in_place_of_a_cookies_file_is_not_echoed(self):
+        r = tg.validate_cookie_file(self.write("SAPISID=LEAK-VALUE-1234567890; __Secure-3PAPISID=LEAK-OTHER-99\n"))
+        self.assertFalse(r["ok"])
+        self.assertNotIn("LEAK", json.dumps(r))
+
+    def test_only_real_youtube_hosts_count_as_youtube(self):
+        for d in ("youtube.com", ".youtube.com", "www.youtube.com", "music.youtube.com", "WWW.YouTube.COM"):
+            self.assertTrue(tg.is_youtube_domain(d), d)
+        for d in ("notyoutube.com", "evilyoutube.com", "youtube.com.evil.io", "youtube.com.", "www.youtube-nocookie.com",
+                  "accounts.google.com", ".google.com", "youtu.be", "", None):
+            self.assertFalse(tg.is_youtube_domain(d), d)
+        text = tg.to_netscape([{"name": "N", "value": "v", "domain": d, "path": "/", "expires": 4102444800}
+                               for d in ("notyoutube.com", "evilyoutube.com", "youtube.com.evil.io", ".google.com")])
+        self.assertEqual(tg.parse_netscape(text), [])  # none of them is written to the login file
 
 
 # --------------------------------------------------------------- tool discovery
@@ -625,16 +976,32 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(r.extract(bad).code, "unsupported_url")
         self.assertEqual(self.spawns(), [])
 
-    def test_cookies_go_to_youtube_only(self):
+    def test_cookies_go_to_youtube_only_and_as_a_private_copy(self):
         ck = os.path.join(self.tmp, "cookies.txt")
         with open(ck, "w") as fh:
-            fh.write("# Netscape HTTP Cookie File\n")
+            fh.write("# Netscape HTTP Cookie File\n" + CookieTests.login())
+        os.chmod(ck, 0o600)
         r = self.runner(cookies=ck)
         r.extract(YT1)
         r.extract(BC1)
         yt, bc = self.spawns()
-        self.assertEqual(yt[yt.index("--cookies") + 1], ck)
-        self.assertNotIn("--cookies", bc)
+        given = yt[yt.index("--cookies") + 1]
+        self.assertNotEqual(given, ck)  # yt-dlp never gets the real file: it rewrites it on exit
+        self.assertTrue(given.startswith(self.state))
+        self.assertNotIn("--cookies", bc)  # and Bandcamp never sees a YouTube login
+        self.assertFalse(os.path.exists(given))  # the copy is gone afterwards
+
+    def test_a_saved_login_is_picked_up_without_a_restart(self):
+        r = self.runner()  # no TG_COOKIES
+        r.extract(YT1)
+        self.assertNotIn("--cookies", self.spawns()[0])
+        with open(r.default_cookie_path(), "w") as fh:  # what tg_login.py writes
+            fh.write("# Netscape HTTP Cookie File\n" + CookieTests.login())
+        r.extract(YT2)
+        self.assertIn("--cookies", self.spawns()[1])
+        st = r.cookies_status()
+        self.assertTrue(st["auto_detected"] and st["exists"] and st["validation"]["authenticated"])
+        self.assertNotIn("SECRETVALUE", json.dumps(st, default=str))
 
     def test_proxy_modes(self):
         self.assertIn("--proxy", self.runner(proxy="direct")._base_args("youtube"))
@@ -834,6 +1201,601 @@ class RunnerTests(unittest.TestCase):
         self.assertGreaterEqual(r.budgets["youtube"].used(), 10)  # an album is many videos, not one
         self.runner()._base_args("youtube")
         self.assertNotIn("--sleep-interval", self.runner()._base_args("youtube", heavy=True))
+
+    # ---- the YouTube login: private copy, safe merge-back ----------------------
+
+    FAKE_COOKIE_WRITER = r'''#!@PY@
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+argv = sys.argv[1:]
+with open(os.path.join(here, "calls.jsonl"), "a") as fh:
+    fh.write(json.dumps(argv) + "\n")
+if "-v" in argv:
+    sys.exit(1)
+cfg = json.load(open(os.path.join(here, "cookie_behaviour.json")))
+ck = argv[argv.index("--cookies") + 1] if "--cookies" in argv else None
+if ck and cfg.get("write_before_sleep"):  # a process killed mid-write leaves exactly this behind
+    with open(ck, "w") as fh:
+        fh.write(cfg["write"])
+time.sleep(cfg.get("sleep", 0))
+if ck and not cfg.get("write_before_sleep"):
+    with open(ck, "w") as fh:  # yt-dlp rewrites the file it is given when it exits
+        fh.write(cfg["write"])
+sys.stderr.write(cfg.get("stderr", ""))
+sys.stdout.write(cfg.get("stdout", json.dumps({"title": "T"})))
+sys.exit(cfg.get("rc", 0))
+'''
+
+    def cookie_runner(self, master_text, writes, **kw):
+        """A runner whose fake yt-dlp overwrites the cookie file it is handed with `writes`."""
+        with open(self.fake, "w") as fh:
+            fh.write(self.FAKE_COOKIE_WRITER.replace("@PY@", sys.executable))
+        os.chmod(self.fake, 0o755)
+        with open(os.path.join(self.fake_dir, "cookie_behaviour.json"), "w") as fh:
+            json.dump({"write": writes, **kw}, fh)
+        os.makedirs(self.state, exist_ok=True)
+        master = os.path.join(self.tmp, "master.txt")
+        with open(master, "w") as fh:
+            fh.write(master_text)
+        os.chmod(master, 0o600)
+        tools = tg.Tools(ytdlp=self.fake, js=("deno", "/opt/x/deno", "deno 2.9.9"), ffmpeg=None)
+        r = tg.Runner(tools=tools, state_dir=self.state, cookies=master, sleep=lambda s: None,
+                      pacer=tg.Pacer({f: (0.0, 0.0, 8) for f in tg.FAMILIES}),
+                      breaker=tg.Breaker(path=os.path.join(self.state, "b.json"), clock=self.clock), **kw.get("runner", {}))
+        return r, master
+
+    GOOD = "# Netscape HTTP Cookie File\n" + CookieTests.login()
+
+    def read(self, path):
+        with open(path) as fh:
+            return fh.read()
+
+    def test_a_run_that_ends_logged_out_cannot_destroy_the_saved_login(self):
+        # Reproduces what yt-dlp really did to a session YouTube rejected: it saved the cleared jar.
+        r, master = self.cookie_runner(self.GOOD, "# Netscape HTTP Cookie File\n" + CookieTests.line(name="PREF"),
+                                       stderr=CAPTURED_STALE_LOGIN.split("ERROR")[0])
+        out = r.extract(YT1)
+        self.assertTrue(out.ok)
+        self.assertEqual(self.read(master), self.GOOD)  # the real file is exactly as it was
+        self.assertEqual(r._cookie_health["state"], "expired")
+        self.assertIn("cookies_invalid", out.warnings)  # and the run says why it is degraded
+
+    def test_a_run_that_ends_logged_in_merges_its_refreshed_cookies_atomically(self):
+        refreshed = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="NEW")
+        r, master = self.cookie_runner(self.GOOD, refreshed)
+        self.assertTrue(r.extract(YT1).ok)
+        self.assertEqual(self.read(master), refreshed)
+        self.assertEqual(r._cookie_health["state"], "ok")
+        self.assertEqual(oct(os.stat(master).st_mode & 0o777), "0o600")  # never loosened
+        leftovers = [f for f in os.listdir(self.state) if f.startswith(("cookies-run-", ".cookies-"))]
+        self.assertEqual(leftovers, [])  # no stray copies of the login lying around
+
+    def test_signing_in_again_mid_download_is_not_overwritten_by_the_older_run(self):
+        # A download starts with the old login; the person signs in again while it runs. When the old run
+        # finishes it holds an OLDER jar and must not clobber the fresh login.
+        old_refreshed = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="OLD")
+        r, master = self.cookie_runner(self.GOOD, old_refreshed, sleep=0.8)
+        fresh = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="FRESHLOGIN")
+
+        def sign_in_again():
+            time.sleep(0.3)
+            tmp = master + ".new"
+            with open(tmp, "w") as fh:
+                fh.write(fresh)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, master)  # exactly what tg_login.install() does
+        th = threading.Thread(target=sign_in_again)
+        th.start()
+        self.assertTrue(r.extract(YT1).ok)
+        th.join()
+        self.assertEqual(self.read(master), fresh)  # the fresh login survived
+        self.assertEqual(r._cookie_health, {})  # and the old run's verdict about the old session was not recorded
+
+    def test_the_first_of_two_concurrent_runs_to_finish_wins_cleanly(self):
+        refreshed = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="N")
+        r, master = self.cookie_runner(self.GOOD, refreshed, sleep=0.2)
+        ts = [threading.Thread(target=r.extract, args=("https://www.youtube.com/watch?v=%011d" % i,), kwargs={"priority": "interactive"})
+              for i in range(2)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(self.read(master), refreshed)
+        self.assertTrue(tg.validate_cookie_file(master)["authenticated"])
+
+    def test_a_killed_run_leaves_the_login_and_its_health_alone(self):
+        # yt-dlp is killed after truncating its copy: that proves nothing about the login, so nothing is merged,
+        # and the login must not be reported "expired" because of a half-written file.
+        r, master = self.cookie_runner(self.GOOD, "# Netscape HTTP Cookie File\n", write_before_sleep=True, sleep=5)
+        r._cookie_health = {"state": "ok", "at": 1}
+        out = r.extract(YT1, timeout=0.6)
+        self.assertEqual(out.code, "timeout")
+        self.assertEqual(self.read(master), self.GOOD)
+        self.assertEqual(r._cookie_health, {"state": "ok", "at": 1})  # untouched
+        self.assertEqual([f for f in os.listdir(self.state) if f.startswith("cookies-run-")], [])
+
+    # ---- the private copy: where it lives, who may see it, when it is swept
+
+    def dead_pid(self):
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        return p.pid
+
+    def age(self, path, seconds):
+        t = time.time() - seconds
+        os.utime(path, (t, t))
+
+    def test_the_sweep_removes_what_dead_processes_left_and_never_touches_the_login_itself(self):
+        os.makedirs(self.state)
+        keep, gone = set(), set()
+
+        def put(name, age, kind="file", dest=None):
+            path = os.path.join(self.state, name)
+            if kind == "dir":
+                os.makedirs(path)
+                with open(os.path.join(path, "cookies.txt"), "w") as fh:
+                    fh.write(self.GOOD)
+            else:
+                with open(path, "w") as fh:
+                    fh.write(self.GOOD)
+            self.age(path, age)
+            (gone if dest == "gone" else keep).add(name)
+        hours = 3 * 3600
+        put("cookies-run-%d-abc" % self.dead_pid(), 5, "dir", "gone")  # its process is gone: no matter how fresh
+        put("cookies-run-%d-def" % os.getpid(), hours, "dir")  # a live process (this one) may be mid-download
+        put("cookies-run-1-ghi", hours, "dir")  # so may any other live one (init: alive, maybe not ours)
+        put("cookies-run-%d-old" % os.getpid(), 2 * 86400, "dir", "gone")  # but not for ever (pid reuse)
+        put(".cookies-aged", hours, dest="gone")  # atomic-write temps exist for milliseconds
+        put(".youtube-cookies-aged", hours, dest="gone")  # tg_login's temp: it used to live for ever
+        put(".cookies-fresh", 5)
+        put("cookies-run-legacy.txt", hours, dest="gone")  # a copy from before the pid went into the name
+        put("cookies-run-legacy-fresh.txt", 5)
+        for name in ("youtube-cookies.txt", "youtube-cookies.txt.prev", "youtube-cookies.txt.lock", "breaker.json"):
+            put(name, 30 * 86400)  # old, and still not the sweep's business
+        put("yt-dlp-cache", hours, "dir")
+        self.runner()  # constructing a Runner sweeps
+        self.assertEqual(set(os.listdir(self.state)) & (keep | gone), keep)
+
+    def test_one_entry_that_cannot_be_removed_does_not_stop_the_sweep(self):
+        os.makedirs(self.state)
+        for name in (".cookies-a", ".cookies-b", ".cookies-c"):
+            path = os.path.join(self.state, name)
+            open(path, "w").close()
+            self.age(path, 3600)
+        real = os.remove
+
+        def picky(path, *a, **k):
+            if str(path).endswith(".cookies-a"):
+                raise PermissionError(13, "Permission denied")
+            return real(path, *a, **k)
+        with mock.patch.object(tg.os, "remove", picky):
+            self.runner()
+        self.assertEqual(sorted(os.listdir(self.state)), [".cookies-a"])  # the others went anyway
+
+    def test_a_download_that_outlives_the_old_ten_minute_rule_keeps_its_copy(self):
+        refreshed = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="N")
+        r, master = self.cookie_runner(self.GOOD, refreshed, sleep=1.2)
+        t = threading.Thread(target=r.extract, args=(YT1,))
+        t.start()
+        run_dir = None
+        for _ in range(250):
+            dirs = [d for d in os.listdir(self.state) if d.startswith("cookies-run-")]
+            if dirs:
+                run_dir = os.path.join(self.state, dirs[0])
+                break
+            time.sleep(0.02)
+        self.assertTrue(run_dir)
+        self.age(run_dir, 2 * 3600)  # it has been "running" for two hours as far as mtimes can tell
+        tg.Runner(tools=r.tools, state_dir=self.state, cookies=master)  # the doctor / a restart: its init sweeps
+        self.assertTrue(os.path.isdir(run_dir), "another process swept a live run's credential copy")
+        t.join(15)
+        self.assertEqual(self.read(master), refreshed)  # and the run finished and merged as usual
+        self.assertEqual(r._cookie_health["state"], "ok")
+        self.assertEqual([d for d in os.listdir(self.state) if d.startswith("cookies-run-")], [])
+
+    def test_the_sweep_also_runs_now_and_then_not_only_at_startup(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        with mock.patch.object(r, "_sweep_cookie_copies") as sweep:
+            r.extract(YT1)
+            self.assertEqual(sweep.call_count, 0)  # too soon
+            r._last_sweep = time.monotonic() - 700
+            r.extract(YT2)
+            r.extract(YT3)
+            self.assertEqual(sweep.call_count, 1)  # once per interval, not once per request
+
+    FAKE_STATTER = r'''#!@PY@
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+argv = sys.argv[1:]
+if "-v" in argv:
+    sys.exit(1)
+ck = argv[argv.index("--cookies") + 1]
+d = os.path.dirname(ck)
+with open(os.path.join(here, "stat.json"), "w") as fh:
+    json.dump({"file": oct(os.stat(ck).st_mode & 0o777), "dir": oct(os.stat(d).st_mode & 0o777),
+               "dirname": os.path.basename(d), "parent": os.getppid()}, fh)
+sys.stdout.write(json.dumps({"title": "T"}))
+'''
+
+    def test_the_copy_yt_dlp_is_given_is_private_and_carries_this_processs_pid(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        with open(self.fake, "w") as fh:
+            fh.write(self.FAKE_STATTER.replace("@PY@", sys.executable))
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        self.assertTrue(r.extract(YT1).ok)
+        with open(os.path.join(self.fake_dir, "stat.json")) as fh:
+            st = json.load(fh)
+        self.assertEqual((st["file"], st["dir"]), ("0o600", "0o700"))  # even a file yt-dlp re-creates is out of reach
+        self.assertTrue(st["dirname"].startswith("cookies-run-%d-" % os.getpid()))
+        self.assertEqual(st["parent"], os.getpid())
+        self.assertEqual([d for d in os.listdir(self.state) if d.startswith("cookies-run-")], [])  # and gone afterwards
+
+    def test_a_copy_that_cannot_be_written_leaves_nothing_behind_and_the_download_goes_ahead_logged_out(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        real = os.fdopen
+
+        class Full(object):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def write(self, data):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def fdopen(fd, mode="r", *a, **k):
+            return Full() if mode == "wb" else real(fd, mode, *a, **k)
+        with mock.patch.object(tg.os, "fdopen", fdopen):
+            out = r.extract(YT1)
+        self.assertTrue(out.ok)
+        self.assertNotIn("--cookies", self.calls()[-1])
+        self.assertEqual([d for d in os.listdir(self.state) if d.startswith(("cookies-run-", ".cookies-"))], [])
+
+    def test_a_new_state_dir_is_private_and_a_shared_one_is_left_alone(self):
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        fresh = os.path.join(self.tmp, "newstate")
+        tg.Runner(tools=tg.Tools(), state_dir=fresh)
+        self.assertEqual(oct(os.stat(fresh).st_mode & 0o777), "0o700")
+        shared = os.path.join(self.tmp, "shared")
+        os.makedirs(shared)
+        os.chmod(shared, 0o755)
+        tg.Runner(tools=tg.Tools(), state_dir=shared)
+        self.assertEqual(oct(os.stat(shared).st_mode & 0o777), "0o755")  # not ours to tighten
+
+    # ---- merging back: only a whole, still-logged-in jar, and only atomically
+
+    def test_a_jar_that_was_cut_off_never_replaces_a_working_login(self):
+        whole = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="N")
+        for what, jar in (("ends mid-row", whole.rstrip("\n")[:-3]),
+                          ("no final newline", whole.rstrip("\n")),
+                          ("a short row", whole + ".youtube.com\tTRUE\t/\n")):
+            r, master = self.cookie_runner(self.GOOD, jar)
+            self.assertTrue(r.extract(YT1).ok, what)
+            self.assertEqual(self.read(master), self.GOOD, what)
+            self.assertEqual(r._cookie_health, {}, what)  # and a half-written jar proves nothing about the login
+
+    def test_an_exception_inside_a_run_merges_nothing_and_records_nothing(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        inode = os.stat(master).st_ino
+        with self.assertRaises(RuntimeError):
+            with r._cookie_session("youtube"):
+                raise RuntimeError("boom")  # e.g. the process could not even be started
+        self.assertEqual(r._cookie_health, {})
+        self.assertEqual(os.stat(master).st_ino, inode)
+        self.assertEqual([d for d in os.listdir(self.state) if d.startswith("cookies-run-")], [])
+
+    def test_a_refreshed_login_replaces_the_master_in_one_atomic_step(self):
+        refreshed = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="N")
+        r, master = self.cookie_runner(self.GOOD, refreshed)
+        inode = os.stat(master).st_ino
+        replaced = []
+        real = os.replace
+        with mock.patch.object(tg.os, "replace", lambda a, b: (replaced.append((os.path.basename(a), b)), real(a, b))[1]):
+            r.extract(YT1)
+        self.assertEqual(self.read(master), refreshed)
+        self.assertNotEqual(os.stat(master).st_ino, inode)  # a new file renamed over it, never an in-place rewrite
+        mine = [(a, b) for a, b in replaced if b == master]
+        self.assertEqual(len(mine), 1)  # one rename over the login, nothing written into it
+        self.assertTrue(mine[0][0].startswith(".cookies-"))
+
+    def test_interrupting_the_caller_kills_yt_dlp_instead_of_orphaning_it(self):
+        r = self.runner(default={"rc": 0, "stdout": "{}", "stderr": "", "sleep": 30})
+        killed = []
+        real_kill = r._kill_group
+
+        def spy(proc):
+            killed.append(proc.pid)
+            real_kill(proc)
+        with mock.patch.object(r, "_kill_group", spy), \
+                mock.patch.object(subprocess.Popen, "communicate", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                r.extract(SC1)
+        self.assertEqual(len(killed), 1)
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(killed[0], 0)  # not left running (nor left a zombie: _kill_group reaped it)
+
+    # ---- the lock every process takes before it touches the saved login
+
+    HOLD = ("import sys, time\nsys.path.insert(0, %r)\nimport tg_ytdlp as tg\n"
+            "with tg.cookie_lock(sys.argv[1]) as held:\n    print('held' if held else 'not', flush=True)\n"
+            "    time.sleep(float(sys.argv[2]))\n" % DEVICE_DIR)
+
+    def holder(self, master, seconds):
+        p = subprocess.Popen([sys.executable, "-c", self.HOLD, master, str(seconds)], stdout=subprocess.PIPE, text=True)
+
+        def reap():
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            p.stdout.close()
+        self.addCleanup(reap)
+        self.assertEqual(p.stdout.readline().strip(), "held")
+        return p
+
+    def test_the_runner_waits_for_another_process_that_holds_the_login_lock(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        p = self.holder(master, 1.2)
+        t0 = time.time()
+        with r._cookie_guard(master) as held:
+            self.assertTrue(held)
+            self.assertGreaterEqual(time.time() - t0, 0.9)  # it queued behind the other process
+        p.wait(10)
+
+    def test_a_merge_back_queues_behind_the_lock_too(self):
+        refreshed = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="N")
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        sig = r._signature(master)
+        tmp = os.path.join(self.tmp, "run-copy.txt")
+        with open(tmp, "w") as fh:
+            fh.write(refreshed)
+        p = self.holder(master, 1.2)
+        t0 = time.time()
+        r._merge_cookies(master, tmp, True, sig)
+        self.assertGreaterEqual(time.time() - t0, 0.9)  # not "merge first, lock never"
+        self.assertEqual(self.read(master), refreshed)
+        p.wait(10)
+
+    def test_the_lock_gives_up_rather_than_hanging_a_download(self):
+        master = os.path.join(self.tmp, "m.txt")
+        p = self.holder(master, 3)
+        t0 = time.time()
+        with tg.cookie_lock(master, wait=0.3) as held:
+            self.assertFalse(held)  # carried on without it: advisory, and never a hang
+        self.assertLess(time.time() - t0, 2.0)
+        p.kill()
+
+    # ---- a login that appears on disk ends what the old one caused
+
+    def baseline(self, r):
+        r.cookies_status()  # the first look is only a baseline
+        return r
+
+    def new_login(self, master, text=None):
+        tmp = master + ".new"
+        with open(tmp, "w") as fh:
+            fh.write(text or ("# Netscape HTTP Cookie File\n" + CookieTests.login(val="ANOTHER-LOGIN") +
+                              CookieTests.line(name="X", val="NEW")))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, master)  # exactly what tg_login.install() does
+
+    def trip(self, r):
+        for _ in range(2):
+            r.breaker.record("youtube", ok=False, blocking=True, code="bot_check")
+            r.breaker.record("youtube:search", ok=False, blocking=True, code="bot_check")
+
+    def test_signing_in_again_ends_the_pause_and_the_expired_verdict_at_once(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        self.baseline(r)
+        self.trip(r)
+        r._cookie_health = {"state": "expired", "at": 1}
+        info = tg.pause_info(r)
+        self.assertIn("expired", info["message"])
+        self.new_login(master)
+        self.assertIsNone(tg.pause_info(r))  # a status poll alone is enough: no request, no restart
+        self.assertEqual(r._cookie_health, {})
+        self.assertTrue(r.breaker.allow("youtube")[0])
+        self.assertTrue(r.breaker.allow("youtube:search")[0])
+        self.assertTrue(r.extract(YT1).ok)  # and the very next request runs, with the new login
+
+    def test_a_pause_survives_when_nothing_about_the_login_changed(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        self.baseline(r)
+        self.trip(r)
+        self.assertIsNotNone(tg.pause_info(r))
+        self.assertEqual(r.extract(YT1).code, "circuit_open")
+
+    def test_a_refresh_of_the_same_login_by_any_process_is_not_a_new_login(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        self.baseline(r)
+        self.trip(r)
+        r._cookie_health = {"state": "expired", "at": 1}
+        # the doctor / another worker merges YouTube's rotated cookies: the same login, different bytes and inode
+        self.new_login(master, "# Netscape HTTP Cookie File\n" + CookieTests.login() +
+                       CookieTests.line(name="__Secure-1PSIDTS", val="ROTATED"))
+        self.assertIsNotNone(tg.pause_info(r))  # the pause stands
+        self.assertEqual(r._cookie_health["state"], "expired")
+        self.assertFalse(r.breaker.allow("youtube")[0])
+        self.new_login(master)  # whereas a different LOGIN is recognised even though the file was seen to change before
+        self.assertIsNone(tg.pause_info(r))
+
+    def test_a_second_process_merging_into_the_shared_login_does_not_end_the_services_pause(self):
+        refreshed = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="N")
+        service, master = self.cookie_runner(self.GOOD, refreshed)
+        self.baseline(service)
+        self.trip(service)
+        other = tg.Runner(tools=service.tools, state_dir=self.state, cookies=master, sleep=lambda s: None,
+                          pacer=tg.Pacer({f: (0.0, 0.0, 8) for f in tg.FAMILIES}),
+                          breaker=tg.Breaker(path=os.path.join(self.state, "other.json"), clock=self.clock))
+        inode = os.stat(master).st_ino
+        self.assertTrue(other.extract(YT1).ok)  # e.g. `tg_login --check --verify` or the doctor: it merges a refresh
+        self.assertNotEqual(os.stat(master).st_ino, inode)  # (the master really was rewritten)
+        self.assertIsNotNone(tg.pause_info(service))
+        self.assertEqual(service.extract(YT2).code, "circuit_open")
+
+    def test_the_first_look_is_a_baseline_not_a_change(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        self.trip(r)  # paused before this process ever looked at the login
+        self.assertIsNotNone(tg.pause_info(r))
+
+    def test_this_processs_own_refresh_is_not_mistaken_for_a_new_login(self):
+        refreshed = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="N")
+        r, master = self.cookie_runner(self.GOOD, refreshed)
+        self.baseline(r)
+        self.assertTrue(r.extract(YT1).ok)  # merges: the master's signature changes, by our own hand
+        self.assertEqual(self.read(master), refreshed)
+        self.trip(r)
+        self.assertIsNotNone(tg.pause_info(r))  # a block right after our own merge still pauses
+
+    def test_removing_the_login_is_not_a_new_login(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        self.baseline(r)
+        self.trip(r)
+        os.remove(master)
+        self.assertIsNotNone(tg.pause_info(r))
+
+    def test_a_new_login_forgets_answers_that_needed_one_and_only_those(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        self.baseline(r)
+        keys = {c: ("x", c, False, False) for c in ("age_restricted", "private_or_login", "drm", "not_found")}
+        for code, key in keys.items():
+            r.cache.set(key, tg.Outcome.fail(code, family="youtube"), 3600)
+        r.cache.set(("x", "sc"), tg.Outcome.fail("age_restricted", family="soundcloud"), 3600)
+        self.new_login(master)
+        r.cookies_status()
+        self.assertIsNone(r.cache.get(keys["age_restricted"]))  # "needs an account" was decided as a guest
+        self.assertIsNone(r.cache.get(keys["private_or_login"]))
+        self.assertIsNotNone(r.cache.get(keys["drm"]))  # a login changes nothing about DRM or a 404
+        self.assertIsNotNone(r.cache.get(keys["not_found"]))
+        self.assertIsNotNone(r.cache.get(("x", "sc")))  # nor about another site
+
+    def test_a_restart_during_the_pause_still_says_the_login_looks_expired(self):
+        logged_out = "# Netscape HTTP Cookie File\n" + CookieTests.line(name="PREF")
+        r, master = self.cookie_runner(self.GOOD, logged_out, stderr=CAPTURED_STALE_LOGIN, rc=1, stdout="null")
+        for _ in range(2):
+            out = r.extract("https://www.youtube.com/watch?v=%011d" % _, priority="interactive")
+            self.assertEqual(out.code, "bot_check")
+        self.assertEqual(tg.pause_info(r)["message"], tg.PLAIN["login_expired"])
+        self.assertEqual(self.read(master), self.GOOD)  # (the saved login was never overwritten by the logged-out jar)
+        # the service restarts (launchd KeepAlive): new process, in-memory verdict gone, breaker.json still open
+        again = tg.Runner(tools=r.tools, state_dir=self.state, cookies=master, sleep=lambda s: None,
+                          pacer=tg.Pacer({f: (0.0, 0.0, 8) for f in tg.FAMILIES}),
+                          breaker=tg.Breaker(path=os.path.join(self.state, "b.json"), clock=self.clock))
+        self.assertEqual(again._cookie_health, {})
+        self.assertEqual(tg.pause_info(again)["message"], tg.PLAIN["login_expired"])
+        out = again.extract(YT3)
+        self.assertEqual(out.code, "circuit_open")
+        self.assertEqual(tg.plain_message(out), tg.PLAIN["login_expired"])
+        self.new_login(master)  # and signing in still ends it
+        self.assertIsNone(tg.pause_info(again))
+
+    def test_a_stray_directory_with_an_absurd_pid_does_not_stop_the_service_starting(self):
+        os.makedirs(os.path.join(self.state, "cookies-run-99999999999-x"))
+        self.runner()  # (used to raise OverflowError from os.kill)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "cookies-run-99999999999-x")))
+        self.assertFalse(tg._pid_alive(0))
+        self.assertFalse(tg._pid_alive(-5))
+
+    def test_a_live_process_we_may_not_signal_still_counts_as_alive(self):
+        os.makedirs(os.path.join(self.state, "cookies-run-4242-x"))
+        with mock.patch.object(tg.os, "kill", side_effect=PermissionError(1, "Operation not permitted")):
+            self.runner()  # (as root, kill(1, 0) never raises this, so the branch is covered by hand)
+        self.assertTrue(os.path.isdir(os.path.join(self.state, "cookies-run-4242-x")))
+
+    def test_ctrl_c_while_writing_the_login_leaves_no_copy_of_it_beside_it(self):
+        target = os.path.join(self.tmp, "login.txt")
+        with mock.patch.object(tg.os, "fsync", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                tg.Runner._atomic_write(target, b"secret-bytes")
+        self.assertEqual(os.listdir(self.tmp).count("login.txt"), 0)
+        self.assertEqual([f for f in os.listdir(self.tmp) if f.startswith(".cookies-")], [])
+
+    def test_a_pause_with_an_expired_login_says_so_even_on_requests_that_never_start_yt_dlp(self):
+        r = self.runner()
+        self.trip(r)
+        out = r.extract(YT1)
+        self.assertEqual(out.code, "circuit_open")
+        self.assertEqual(tg.plain_message(out), tg.PLAIN["circuit_open"])  # it used to be "Something went wrong"
+        r._cookie_health = {"state": "expired", "at": 1}
+        out = r.extract(YT2)
+        self.assertIn("cookies_invalid", out.warnings)
+        self.assertEqual(tg.plain_message(out), tg.PLAIN["login_expired"])
+        self.assertEqual(self.spawns(), [])  # (and neither of them started yt-dlp)
+
+    def test_the_default_state_dir_follows_the_environment_it_is_given(self):
+        self.assertEqual(tg.default_state_dir({"TG_STATE_DIR": "/srv/x"}), "/srv/x")
+        with mock.patch.dict(os.environ, {"TG_STATE_DIR": "/shell"}):
+            self.assertEqual(tg.default_state_dir(), "/shell")
+            self.assertNotEqual(tg.default_state_dir({}), "/shell")  # the service's view, not the shell's
+        self.assertTrue(tg.default_state_dir({}).endswith(("Application Support/travelgrabber", ".local/state/travelgrabber")))
+
+    def test_a_proxy_password_containing_an_at_sign_is_still_masked(self):
+        r = self.runner(proxy="http://user:p@ss@proxy.example:3128")
+        self.assertNotIn("ss@", json.dumps(r.status(), default=str))
+        self.assertNotIn("p@ss", json.dumps(r.status(), default=str))
+
+    def test_a_proxy_with_credentials_is_not_reported_back(self):
+        r = self.runner(proxy="user:hunter2@proxy.example:8080")
+        self.assertNotIn("hunter2", json.dumps(r.status(), default=str))
+
+    def test_a_rejected_cookies_file_is_reported_without_its_contents(self):
+        r = self.runner(default={"rc": 1, "stdout": "null", "stderr": ECHO_REJECT + ECHO_SKIP})
+        out = r.extract(YT1)
+        self.assertEqual(out.code, "cookies_file_invalid")
+        self.assertEqual(len(self.spawns()), 1)  # not retried: it will fail the same way
+        seen = json.dumps([out.as_dict(debug=True), r.status(), tg.plain_message(out)], default=str) + out.stderr_tail
+        self.assertNotIn("LEAK", seen)
+        self.assertIn("damaged", tg.plain_message(out))
+        self.assertEqual(tg.contract_code(out), "other")
+
+    def test_a_file_that_never_had_a_login_is_reported_as_logged_out(self):
+        r, master = self.cookie_runner("# Netscape HTTP Cookie File\n" + CookieTests.line(name="PREF"),
+                                       "# Netscape HTTP Cookie File\n" + CookieTests.line(name="PREF"))
+        r.extract(YT1)
+        self.assertEqual(r._cookie_health["state"], "logged_out")
+
+    def test_concurrent_runs_never_leave_a_corrupt_or_logged_out_master(self):
+        refreshed = "# Netscape HTTP Cookie File\n" + CookieTests.login() + CookieTests.line(name="__Secure-1PSIDTS", val="N")
+        r, master = self.cookie_runner(self.GOOD, refreshed, sleep=0.15)
+        urls = ["https://www.youtube.com/watch?v=%011d" % i for i in range(10)]
+        errs = []
+
+        def work(u):
+            out = r.extract(u, priority="interactive")
+            if not out.ok:
+                errs.append(out.code)
+        ts = [threading.Thread(target=work, args=(u,)) for u in urls]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(errs, [])
+        v = tg.validate_cookie_file(master)  # whichever run wrote last, the file is whole and a login
+        self.assertTrue(v["ok"] and v["authenticated"], v)
+
+    def test_unreadable_cookies_run_logged_out_instead_of_failing_the_download(self):
+        r, master = self.cookie_runner(self.GOOD, self.GOOD)
+        real_open = open
+
+        def deny(path, *a, **kw):  # root ignores permission bits, so simulate the failure directly
+            if str(path) == master:
+                raise PermissionError(13, "Permission denied", master)
+            return real_open(path, *a, **kw)
+        with mock.patch.object(tg, "open", deny, create=True):
+            out = r.extract(YT1)
+        self.assertTrue(out.ok)  # the download carried on, just logged out
+        self.assertNotIn("--cookies", self.calls()[-1])
+        self.assertEqual(r._cookie_health["state"], "unreadable")
+
+    def test_an_expired_login_is_named_in_the_apps_wording(self):
+        out = tg.Outcome.fail("bot_check", family="youtube", warnings=["cookies_invalid"])
+        self.assertIn("login", tg.plain_message(out).lower())
+        self.assertIn("expired", tg.plain_message(out))
+        self.assertNotIn("expired", tg.plain_message(tg.Outcome.fail("bot_check", family="youtube")))
+        v = _their_validator()
+        if v:
+            before = len(v.problems)
+            v.check_message("m", tg.plain_message(out))
+            self.assertEqual(v.problems[before:], [])
 
     # ---- previews and media 403s
 
@@ -1168,6 +2130,37 @@ class GlueTests(unittest.TestCase):
         self.assertIsNone(tg.upload_date_of({}))
 
 
+class MessageTests(unittest.TestCase):
+    def test_every_message_the_phone_can_see_fits_the_apps_contract(self):
+        v = _their_validator()
+        for key, text in tg.PLAIN.items():
+            self.assertLessEqual(len(text), 200, key)
+            self.assertNotIn("/", text.replace("/s", ""), key)  # no paths, no yt-dlp output
+            if v:
+                before = len(v.problems)
+                v.check_message(key, text)
+                self.assertEqual(v.problems[before:], [], key)
+        self.assertIn("looks expired", tg.PLAIN["login_expired"])  # a verdict from a guess is worded as one
+
+    def test_a_paused_youtube_gets_a_pause_message_that_matches_its_cause(self):
+        class R(object):  # the bits of a Runner pause_info reads
+            _cookie_health = {}
+
+            def __init__(self, health):
+                self._cookie_health = health
+                self.b = tg.Breaker(clock=Clock())
+                self.b.record("youtube", ok=False, blocking=True, code="bot_check")
+                self.b.record("youtube", ok=False, blocking=True, code="bot_check")
+                self.breaker = self.b
+
+            def _notice_login_change(self, family):
+                pass
+        generic = tg.pause_info(R({}), now=1.0)["message"]
+        expired = tg.pause_info(R({"state": "expired"}), now=1.0)["message"]
+        self.assertEqual(expired, tg.PLAIN["login_expired"])
+        self.assertNotEqual(generic, expired)
+
+
 class OutcomeTests(unittest.TestCase):
     def test_as_dict_hides_internals_unless_debug(self):
         o = tg.Outcome.fail("bot_check", "x", stderr_tail="SECRET PATH /Users/x", family="youtube")
@@ -1186,6 +2179,9 @@ class OutcomeTests(unittest.TestCase):
         codes |= {"timeout", "tool_missing", "circuit_open", "budget_exhausted", "bad_output", "bad_request",
                   "unknown", "tls_error", "preview_unsupported", "media_forbidden"}
         self.assertEqual([c for c in sorted(codes) if c not in tg.HINTS], [])
+
+
+HDR_COOKIES = "# Netscape HTTP Cookie File\n"
 
 
 class DoctorTests(unittest.TestCase):
@@ -1221,9 +2217,377 @@ class DoctorTests(unittest.TestCase):
             fh.write("binary")
         self.assertEqual(d.install_method(plain, "darwin_exe")["kind"], "official-binary")
 
+    # ---- the YouTube login in the doctor's advice
+
+    def runner_with(self, cookie_text=None, health=None, explicit=False):
+        state = tempfile.mkdtemp(dir=self.tmp)  # one per case: they must not see each other's files
+        path = os.path.join(state, "youtube-cookies.txt")
+        if cookie_text is not None:
+            with open(path, "w") as fh:
+                fh.write(cookie_text)
+            os.chmod(path, 0o600)
+        r = tg.Runner(tools=tg.Tools(), state_dir=state, cookies=path if explicit else "")
+        if health:
+            r._cookie_health = {"state": health, "at": time.time()}
+        return r
+
+    @staticmethod
+    def titles(rep):
+        return {f["title"]: f["priority"] for f in rep.fixes}
+
+    def test_blocked_with_no_login_leads_with_signing_in(self):
+        rep = self.d.Report()
+        self.d._youtube_blocked(rep, tg.Outcome.fail("bot_check", family="youtube"), "metadata", self.runner_with())
+        t = self.titles(rep)
+        self.assertEqual(t["Sign in to YouTube"], 1)  # the first thing to do, ahead of waiting it out
+        self.assertIn("Clear the block", t)
+        self.assertLess(t["Sign in to YouTube"], t["Clear the block"])
+        fix = [f for f in rep.fixes if f["title"] == "Sign in to YouTube"][0]
+        self.assertEqual(fix["commands"], ["python3 device/tg_login.py"])
+        self.assertTrue(any("risks it being flagged or banned" in st for st in fix["steps"]))  # said once, plainly
+        self.assertTrue(any("Screen Sharing" in st for st in fix["steps"]))  # and that it needs a screen
+        self.assertEqual(rep.verdicts["youtube"]["status"], "BLOCKED")
+
+    def test_blocked_while_logged_in_is_an_ip_problem_and_does_not_ask_to_sign_in_again(self):
+        rep = self.d.Report()
+        r = self.runner_with(HDR_COOKIES + CookieTests.login())
+        self.d._youtube_blocked(rep, tg.Outcome.fail("bot_check", family="youtube"), "download", r)
+        self.assertNotIn("Sign in to YouTube", self.titles(rep))
+        self.assertEqual(self.titles(rep)["Clear the block"], 2)
+        self.assertIn("logged in, but YouTube still refuses", rep.verdicts["youtube"]["detail"])
+
+    def test_a_rejected_login_says_so_and_keeps_the_old_one_noted(self):
+        rep = self.d.Report()
+        r = self.runner_with(HDR_COOKIES + CookieTests.login())
+        self.d._youtube_blocked(rep, tg.Outcome.fail("bot_check", family="youtube", warnings=["cookies_invalid"]), "metadata", r)
+        self.assertEqual(self.titles(rep), {"Sign in to YouTube again": 1})
+        self.assertIn("rejected", rep.verdicts["youtube"]["detail"])
+        self.assertIn(".prev", rep.fixes[0]["why"])
+        rep = self.d.Report()  # same conclusion from the runner's own bookkeeping, no warning needed
+        self.d._youtube_blocked(rep, tg.Outcome.fail("bot_check", family="youtube"), "download",
+                                self.runner_with(HDR_COOKIES + CookieTests.login(), health="expired"))
+        self.assertEqual(list(self.titles(rep)), ["Sign in to YouTube again"])
+
+    def test_the_cookie_section_in_each_state(self):
+        def run(r):
+            rep = self.d.Report()
+            self.d.check_cookies(rep, r)
+            return rep
+        rep = run(self.runner_with())
+        self.assertEqual(rep.checks[0]["status"], "info")
+        self.assertIn("guest", rep.checks[0]["detail"])
+        self.assertEqual(rep.fixes, [])  # being logged out is not itself a problem
+        rep = run(self.runner_with(HDR_COOKIES + CookieTests.login()))
+        self.assertEqual(rep.checks[0]["status"], "ok")
+        self.assertIn("found automatically", rep.checks[0]["detail"])
+        rep = run(self.runner_with(HDR_COOKIES + CookieTests.login(), explicit=True))
+        self.assertIn("TG_COOKIES", rep.checks[0]["detail"])
+        rep = run(self.runner_with(HDR_COOKIES + CookieTests.line(name="PREF")))
+        self.assertEqual(rep.checks[0]["status"], "fail")
+        self.assertIn("NOT a login", rep.checks[0]["detail"])
+        self.assertIn("Sign in to YouTube", self.titles(rep))
+        bad_row = "youtube.com\tTRUE\t/\tTRUE\t4102444800\tPREF\tLEAK-VALUE-123\n"  # yt-dlp refuses the whole file
+        rep = run(self.runner_with(HDR_COOKIES + CookieTests.login() + bad_row))
+        self.assertEqual(rep.checks[0]["status"], "fail")  # "logged in" is not enough if yt-dlp would reject the file
+        self.assertIn("would reject the file", rep.checks[0]["detail"])
+        self.assertIn("include subdomains", rep.checks[0]["detail"])
+        self.assertNotIn("LEAK", self.d.render(rep))
+        self.assertIn("Re-create the YouTube login file", self.titles(rep))
+        missing = self.runner_with(explicit=True)  # TG_COOKIES set, file absent
+        rep = run(missing)
+        self.assertEqual(rep.checks[0]["status"], "fail")
+        self.assertIn("does not exist", rep.checks[0]["detail"])
+
+    def test_the_report_never_contains_cookie_values(self):
+        r = self.runner_with(HDR_COOKIES + CookieTests.login(val="TOPSECRETVALUE"), health="ok")
+        rep = self.d.Report()
+        self.d.check_cookies(rep, r)
+        self.d._youtube_blocked(rep, tg.Outcome.fail("bot_check", family="youtube"), "x", r)
+        self.assertNotIn("TOPSECRETVALUE", self.d.render(rep) + json.dumps(rep.checks))
+
     def test_redact_hides_proxy_credentials(self):
         self.assertEqual(self.d.redact("http://user:hunter2@proxy:8080"), "http://***@proxy:8080")
         self.assertEqual(self.d.redact("http://proxy:8080"), "http://proxy:8080")
+        self.assertEqual(self.d.redact("user:hunter2@proxy:8080"), "***@proxy:8080")  # no scheme
+
+    def test_the_environment_listing_shows_values_only_for_settings_known_to_be_safe(self):
+        env = {"TG_TOKEN": "supersecret-bearer", "TG_PROXY": "user:hunter2@proxy:8080", "TG_STATE_DIR": "/x/state",
+               "TG_COOKIES": "/c.txt", "TG_SOMETHING_NEW": "mystery"}
+        rep = self.d.Report()
+        with mock.patch.dict(os.environ, env):
+            self.d.check_environment(rep, False, None)
+        text = [c["detail"] for c in rep.checks if c["name"] == "TG_* settings"][0]
+        for secret in ("supersecret-bearer", "hunter2", "mystery", "/c.txt"):
+            self.assertNotIn(secret, text)
+        self.assertIn("TG_TOKEN=<set>", text)
+        self.assertIn("TG_PROXY=***@proxy:8080", text)
+        self.assertIn("TG_STATE_DIR=/x/state", text)
+
+    def test_every_sign_in_remedy_names_the_plist_the_person_pointed_us_at(self):
+        rep = self.d.Report()
+        rep.facts["plist_arg"] = "/tmp/x.plist"
+        self.d._youtube_blocked(rep, tg.Outcome.fail("bot_check", family="youtube"), "metadata", self.runner_with())
+        self.assertEqual([f for f in rep.fixes if f["title"] == "Sign in to YouTube"][0]["commands"],
+                         ["python3 device/tg_login.py --plist /tmp/x.plist"])
+        rep = self.d.Report()
+        self.d.check_cookies(rep, self.runner_with(explicit=True))  # TG_COOKIES -> a file that is not there
+        self.assertIn("--out", rep.fixes[0]["commands"][0])
+
+    def test_a_state_directory_nobody_can_write_to_is_a_failure_not_a_footnote(self):
+        r = self.runner_with()
+        rep = self.d.Report()
+        self.d.check_state_dir(rep, r)
+        self.assertEqual([c["status"] for c in rep.checks], ["ok"])
+        r.state_persistent = False
+        rep = self.d.Report()
+        self.d.check_state_dir(rep, r)
+        self.assertEqual(rep.checks[0]["status"], "fail")
+        self.assertIn("NOT found", rep.checks[0]["detail"])
+        self.assertIn("Fix the state directory's ownership", self.titles(rep))
+
+    def test_reset_breaker_takes_effect_in_a_running_webhook_and_says_which_directory(self):
+        state = tempfile.mkdtemp(dir=self.tmp)
+        running = tg.Breaker(path=os.path.join(state, "breaker.json"), clock=Clock())
+        running.record("youtube", ok=False, blocking=True)
+        running.record("youtube", ok=False, blocking=True)
+        self.assertFalse(running.allow("youtube")[0])
+        out = io.StringIO()
+        with mock.patch.dict(os.environ), redirect_stdout(out):
+            self.assertEqual(self.d.main(["--reset-breaker", "--state-dir", state]), 0)
+        self.assertTrue(running.allow("youtube")[0])  # no restart
+        self.assertIn(state, out.getvalue())
+        self.assertIn("no restart needed", out.getvalue())
+
+    # ---- the doctor sends nothing to YouTube while YouTube is paused
+
+    def fake_runner(self, **kw):
+        fake_dir = os.path.join(self.tmp, "fake%d" % len(os.listdir(self.tmp)))
+        os.makedirs(fake_dir)
+        fake = os.path.join(fake_dir, "yt-dlp")
+        with open(fake, "w") as fh:
+            fh.write(FAKE_YTDLP.replace("@PY@", sys.executable))
+        os.chmod(fake, 0o755)
+        with open(os.path.join(fake_dir, "header.txt"), "w") as fh:
+            fh.write(CAPTURED_HEADER)
+        with open(os.path.join(fake_dir, "scenario.json"), "w") as fh:
+            json.dump({"queue": [], "default": {"rc": 0, "stdout": json.dumps({"title": "T", "formats": [], "entries": []}),
+                                                "stderr": ""}}, fh)
+        state = tempfile.mkdtemp(dir=self.tmp)
+        r = tg.Runner(tools=tg.Tools(ytdlp=fake, js=("deno", "/opt/x/deno", "deno 2.9.9"), ffmpeg=None), state_dir=state,
+                      cookies="", sleep=lambda s: None, pacer=tg.Pacer({f: (0.0, 0.0, 8) for f in tg.FAMILIES}), **kw)
+        r.bandcamp_search = lambda *a, **k: tg.Outcome(True, data=[{"url": "https://a.bandcamp.com/track/x"}])
+        def fake_calls():
+            path = os.path.join(fake_dir, "calls.jsonl")
+            if not os.path.exists(path):
+                return []
+            with open(path) as fh:
+                return [json.loads(ln) for ln in fh if ln.strip()]
+        r.fake_calls = fake_calls
+        return r
+
+    @staticmethod
+    def youtube_argv(calls):
+        """The yt-dlp runs aimed at YouTube (the target is the last argument, after `--`)."""
+        return [c for c in calls if "youtube" in c[-1] or c[-1].startswith("ytsearch")]
+
+    def test_a_paused_youtube_gets_no_request_at_all_and_the_report_still_says_how_to_fix_it(self):
+        r = self.fake_runner()
+        for key in ("youtube",):
+            r.breaker.record(key, ok=False, blocking=True, code="bot_check")
+            r.breaker.record(key, ok=False, blocking=True, code="bot_check")
+        rep = self.d.Report()
+        self.d.check_sources(rep, r, True)
+        self.assertEqual(self.youtube_argv(r.fake_calls()), [])  # not even the "harmless" flat search
+        self.assertEqual(rep.verdicts["youtube"]["status"], "BLOCKED")
+        self.assertIn("sent no YouTube request", rep.verdicts["youtube"]["detail"])
+        titles = self.titles(rep)
+        self.assertEqual(titles["Sign in to YouTube"], 1)  # the login is the way out, not only --reset-breaker
+        self.assertIn("YouTube is paused to avoid deepening a block", titles)
+        reset = [f for f in rep.fixes if f["title"] == "YouTube is paused to avoid deepening a block"][0]
+        self.assertIn("--reset-breaker", reset["commands"][0])
+        self.assertIn("Clear the block", titles)  # what could have caused it, and how to clear it, even while paused
+
+    def test_a_search_pause_alone_also_holds_the_doctor_back(self):
+        r = self.fake_runner()
+        for _ in range(2):
+            r.breaker.record("youtube:search", ok=False, blocking=True, code="rate_limited")
+        rep = self.d.Report()
+        self.d.check_sources(rep, r, True)
+        self.assertEqual(self.youtube_argv(r.fake_calls()), [])
+        self.assertEqual(rep.verdicts["youtube"]["status"], "BLOCKED")
+
+    def test_no_youtube_means_no_youtube_request(self):
+        r = self.fake_runner()
+        rep = self.d.Report()
+        self.d.check_sources(rep, r, False)
+        self.assertEqual(rep.verdicts["youtube"]["status"], "SKIPPED")
+        self.assertEqual(self.youtube_argv(r.fake_calls()), [])
+        self.assertTrue(r.fake_calls())  # (Bandcamp and SoundCloud were still checked)
+
+    def test_a_paused_youtube_with_a_login_still_says_how_to_find_out_whether_the_login_died(self):
+        r = self.fake_runner()
+        with open(r.default_cookie_path(), "w") as fh:
+            fh.write(HDR_COOKIES + CookieTests.login())
+        os.chmod(r.default_cookie_path(), 0o600)
+        for _ in range(2):
+            r.breaker.record("youtube", ok=False, blocking=True, code="bot_check")
+        rep = self.d.Report()
+        rep.facts["plist_arg"] = "/tmp/my plist.plist"
+        self.d.check_sources(rep, r, True)
+        again = [f for f in rep.fixes if f["title"].startswith("Sign in to YouTube again")][0]
+        self.assertEqual(again["commands"], ["python3 device/tg_login.py --plist '/tmp/my plist.plist'"])
+        self.assertTrue(any("--check --verify" in st and "--plist '/tmp/my plist.plist'" in st for st in again["steps"]))
+        self.assertGreater(again["priority"], self.titles(rep)["YouTube is paused to avoid deepening a block"])
+        self.assertIn("Clear the block", self.titles(rep))
+
+    def test_every_remedy_that_names_tg_login_carries_the_plist_it_was_given(self):
+        plist_arg = "/tmp/my plist.plist"
+        quoted = "--plist '%s'" % plist_arg
+        reports = []
+        blocked = tg.Outcome.fail("bot_check", family="youtube")
+        for state in (None, HDR_COOKIES + CookieTests.login()):
+            rep = self.d.Report()
+            rep.facts["plist_arg"] = plist_arg
+            self.d._youtube_blocked(rep, blocked, "metadata", self.runner_with(state))
+            reports.append(rep)
+        rep = self.d.Report()
+        rep.facts["plist_arg"] = plist_arg
+        self.d._youtube_blocked(rep, tg.Outcome.fail("bot_check", family="youtube", warnings=["cookies_invalid"]), "x",
+                                self.runner_with(HDR_COOKIES + CookieTests.login()))
+        reports.append(rep)
+        for runner in (self.runner_with(explicit=True), self.runner_with(HDR_COOKIES + CookieTests.line(name="PREF")),
+                       self.runner_with(HDR_COOKIES + CookieTests.login() +
+                                        "youtube.com\tTRUE\t/\tTRUE\t4102444800\tPREF\tv\n")):
+            rep = self.d.Report()
+            rep.facts["plist_arg"] = plist_arg
+            self.d.check_cookies(rep, runner)
+            reports.append(rep)
+        paused = self.fake_runner()
+        for _ in range(2):
+            paused.breaker.record("youtube", ok=False, blocking=True)
+        for with_login in (False, True):
+            if with_login:
+                with open(paused.default_cookie_path(), "w") as fh:
+                    fh.write(HDR_COOKIES + CookieTests.login())
+            rep = self.d.Report()
+            rep.facts["plist_arg"] = plist_arg
+            self.d.check_sources(rep, paused, True)
+            reports.append(rep)
+        seen = 0
+        for rep in reports:
+            for fix in rep.fixes:
+                for text in fix["commands"] + fix["steps"]:
+                    if "tg_login.py" in text:
+                        seen += 1
+                        self.assertIn(quoted, text, (fix["title"], text))
+        self.assertGreaterEqual(seen, 8)  # (the check above really did look at the remedies)
+
+    def test_a_plist_that_cannot_be_read_is_reported_and_never_a_traceback(self):
+        cases = {"truncated": "<?xml version='1.0'?><plist><dict><key>EnvironmentVariables",
+                 "empty": "", "env-is-an-array": None}
+        for name, body in cases.items():
+            path = os.path.join(self.tmp, name + "-downie-webhook.plist")
+            if body is None:
+                with open(path, "wb") as fh:
+                    self.plistlib.dump({"EnvironmentVariables": ["TG_STATE_DIR=/x"]}, fh)
+            else:
+                with open(path, "w") as fh:
+                    fh.write(body)
+            self.assertEqual(self.d.load_plist(path), {} if body is not None else {"EnvironmentVariables": ["TG_STATE_DIR=/x"]})
+            with self.assertRaises(self.d.PlistError) as cm:
+                self.d.service_env_from(self.d.load_plist(path, strict=True))
+            self.assertTrue(path in str(cm.exception) or "EnvironmentVariables" in str(cm.exception), name)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ), redirect_stdout(out), mock.patch("sys.stderr", err):
+                rc = self.d.main(["--plist", path, "--check-cookies", "--state-dir", tempfile.mkdtemp(dir=self.tmp)])
+            self.assertIn(rc, (0, 1), name)
+            self.assertIn("LaunchAgent plist", out.getvalue(), name)  # a FAIL row in the report instead of a crash
+            with mock.patch.dict(os.environ), redirect_stdout(io.StringIO()), mock.patch("sys.stderr", err):
+                self.assertEqual(self.d.main(["--plist", path, "--as-service"]), 2, name)  # no running on a guess
+            self.assertIn("Fix it", err.getvalue())
+
+    def test_a_mistyped_plist_is_an_error_not_a_silently_ignored_option(self):
+        err = io.StringIO()
+        with mock.patch.dict(os.environ), mock.patch("sys.stderr", err):
+            self.assertEqual(self.d.main(["--plist", os.path.join(self.tmp, "typo.plist"), "--check-cookies"]), 2)
+        self.assertIn("typo.plist", err.getvalue())
+        self.assertIn("does not exist", err.getvalue())
+
+    def _unwritable(self, state):
+        real = os.access
+        return mock.patch.object(tg.os, "access",
+                                 lambda p, m, *a, **k: False if os.path.abspath(str(p)) == os.path.abspath(state) else real(p, m, *a, **k))
+
+    def test_a_runner_given_a_state_dir_it_cannot_write_falls_back_and_says_so(self):
+        state = tempfile.mkdtemp(dir=self.tmp)
+        with self._unwritable(state):
+            r = tg.Runner(tools=tg.Tools(), state_dir=state)
+        self.addCleanup(shutil.rmtree, r.state_dir, True)
+        self.assertFalse(r.state_persistent)
+        self.assertNotEqual(r.state_dir, state)
+        self.assertTrue(os.path.basename(r.state_dir).startswith("travelgrabber-"))
+
+    def test_reset_breaker_on_a_state_dir_it_cannot_write_names_the_real_directory_and_cleans_up(self):
+        state = tempfile.mkdtemp(dir=self.tmp)
+        tmp_before = set(os.listdir(tempfile.gettempdir()))
+        err = io.StringIO()
+        with mock.patch.dict(os.environ), self._unwritable(state), mock.patch("sys.stderr", err):
+            rc = self.d.main(["--reset-breaker", "--state-dir", state])
+        self.assertEqual(rc, 1)
+        self.assertIn(state, err.getvalue())  # the configured directory, not a throwaway one
+        self.assertEqual({d for d in set(os.listdir(tempfile.gettempdir())) - tmp_before if d.startswith("travelgrabber-")}, set())
+
+    def test_reset_breaker_does_not_claim_success_when_nothing_could_be_written(self):
+        state = tempfile.mkdtemp(dir=self.tmp)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ), mock.patch.object(tg.Breaker, "_save", return_value=False), \
+                redirect_stdout(out), mock.patch("sys.stderr", err):
+            rc = self.d.main(["--reset-breaker", "--state-dir", state])
+        self.assertEqual(rc, 1)
+        self.assertIn("still in effect", err.getvalue())
+        self.assertNotIn("cleared", out.getvalue())
+
+    def test_the_exit_code_follows_the_verdicts(self):
+        def run(status):
+            out = io.StringIO()
+
+            def sources(rep, runner, do_youtube):
+                rep.verdict("youtube", status, "x")
+            with mock.patch.dict(os.environ), \
+                    mock.patch.object(tg.Tools, "discover", return_value=tg.Tools(ytdlp="/x/yt-dlp", js=None, ffmpeg=None)), \
+                    mock.patch.object(self.d, "check_tools", return_value={}), \
+                    mock.patch.object(self.d, "check_network"), mock.patch.object(self.d, "check_sources", sources), \
+                    redirect_stdout(out):
+                return self.d.main(["--state-dir", tempfile.mkdtemp(dir=self.tmp)])
+        self.assertEqual(run("OK"), 0)
+        self.assertEqual(run("SKIPPED"), 0)
+        self.assertEqual(run("BLOCKED"), 1)
+        self.assertEqual(run("DEGRADED"), 1)
+
+    def test_the_report_only_mentions_a_restart_when_something_needs_one(self):
+        rep = self.d.Report()
+        rep.fix(1, "Sign in to YouTube", ["python3 device/tg_login.py"], "because")
+        self.assertNotIn("restart the webhook", self.d.render(rep))
+        self.assertNotIn("== VERDICT ==", self.d.render(rep))  # and no empty header either
+        rep.fix(2, "Install a JavaScript runtime", ["brew install deno"], "needed")
+        self.assertIn("restart the webhook", self.d.render(rep))
+        rep = self.d.Report()
+        rep.fix(1, "Rule out a proxy", [], "x", steps=["set TG_PROXY=direct in the LaunchAgent plist's EnvironmentVariables"])
+        self.assertIn("restart the webhook", self.d.render(rep))
+        rep.verdict("youtube", "OK", "fine")
+        self.assertIn("== VERDICT ==", self.d.render(rep))
+
+    def test_a_paused_youtube_with_a_login_does_not_ask_to_sign_in_again(self):
+        r = self.fake_runner()
+        with open(r.default_cookie_path(), "w") as fh:
+            fh.write(HDR_COOKIES + CookieTests.login())
+        os.chmod(r.default_cookie_path(), 0o600)
+        for _ in range(2):
+            r.breaker.record("youtube", ok=False, blocking=True, code="bot_check")
+        rep = self.d.Report()
+        self.d.check_sources(rep, r, True)
+        self.assertNotIn("Sign in to YouTube", self.titles(rep))
+        self.assertIn("YouTube is paused to avoid deepening a block", self.titles(rep))
 
     def test_plist_environment_is_read_without_a_hardcoded_label(self):
         path = os.path.join(self.tmp, "x-downie-webhook.plist")
@@ -1256,7 +2620,9 @@ class LiveTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
-        os.environ["TG_STATE_DIR"] = cls.tmp
+        cls._env = mock.patch.dict(os.environ, {"TG_STATE_DIR": cls.tmp})
+        cls._env.start()
+        cls.addClassCleanup(cls._env.stop)  # (tearDownClass is not called when setUpClass skips)
         cls.r = tg.Runner()
         if not cls.r.tools.ytdlp:
             raise unittest.SkipTest("yt-dlp not installed")
